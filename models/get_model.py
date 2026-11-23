@@ -4,6 +4,7 @@ from .res_unet_adrian import UNet as unet
 from .res_unet_adrian import AuxiliarySaliencyDecoder
 from .fr_u2 import FullResolutionMultiResU2
 from .fr_u2_lite import FullResolutionMultiResU2Lite
+from .spectral_gate import SpectralGate, SPECTRAL_GATE_TYPES
 
 import torch
 import torch.nn.functional as F
@@ -174,6 +175,24 @@ def validate_u2_arch(u2_arch, fr_u2_base_channels, fr_u2_dilations,
     return u2_arch, base_channels, dilations
 
 
+def validate_spectral_gate(spectral_gate, model_name, u2_arch='unet', fr_lite=False):
+    """Validate the optional U2-bottleneck spectral-gate adapter settings."""
+    if spectral_gate not in SPECTRAL_GATE_TYPES:
+        raise ValueError('spectral_gate must be one of {}, got {!r}'.format(
+            SPECTRAL_GATE_TYPES, spectral_gate))
+    if spectral_gate == 'none':
+        return 'none'
+    if model_name not in ('wnet', 'big_wnet'):
+        raise ValueError(
+            'spectral_gate requires the W-Net U2 encoder (model_name wnet or big_wnet), '
+            'got {!r}'.format(model_name))
+    if fr_lite or u2_arch != 'unet':
+        raise ValueError(
+            'spectral_gate is not supported with the full-resolution multi-resolution U2; '
+            'use u2_arch="unet"')
+    return spectral_gate
+
+
 def get_arch_options(cfg):
     if cfg is None:
         cfg = {}
@@ -190,6 +209,7 @@ def get_arch_options(cfg):
         'cross_stage_bridge_scales': get('cross_stage_bridge_scales', 'all'),
         'cross_stage_bridge_init': get('cross_stage_bridge_init', 0.0),
         'structural_saliency': get('structural_saliency', False),
+        'spectral_gate': get('spectral_gate', 'none'),
     }
 
 
@@ -250,7 +270,7 @@ class wnet(torch.nn.Module):
     def __init__(self, n_classes=1, in_c=3, layers=(8,16,32), conv_bridge=True, shortcut=True, mode='train',
                  cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
                  structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
-                 fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False):
+                 fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False, spectral_gate='none'):
         super(wnet, self).__init__()
         if fr_lite:
             if len(layers) != 3:
@@ -280,6 +300,18 @@ class wnet(torch.nn.Module):
                 )
         else:
             raise ValueError('unsupported u2_arch {!r}'.format(u2_arch))
+
+        self.spectral_gate = None
+        if spectral_gate != 'none':
+            # This adapter is opt-in.  Saving and restoring the global torch RNG
+            # state around this construction keeps later initialization and the
+            # training augmentation stream identical to the disabled path.
+            rng_state = torch.get_rng_state()
+            try:
+                self.spectral_gate = SpectralGate(layers[-1], spectral_gate)
+            finally:
+                torch.set_rng_state(rng_state)
+
         self.n_classes = n_classes
         self.mode = mode
         self.u2_arch = u2_arch
@@ -356,6 +388,14 @@ class wnet(torch.nn.Module):
             additions[stage_index] = gate * u1_decoder_features[stage_index]
         return additions
 
+    def _run_u2(self, u2_input, decoder_additions=None):
+        kwargs = {}
+        if decoder_additions is not None:
+            kwargs['decoder_additions'] = decoder_additions
+        if self.spectral_gate is not None:
+            kwargs['bottleneck_adapter'] = self.spectral_gate
+        return self.unet2(u2_input, **kwargs)
+
     def forward(self, x):
         structural_enabled = (
             self.structural_saliency and self.training and self.mode == 'train')
@@ -377,20 +417,20 @@ class wnet(torch.nn.Module):
 
             u2_input = torch.cat([x, x1], dim=1)
             if self.cross_stage_bridge == 'none':
-                x2 = self.unet2(u2_input)
+                x2 = self._run_u2(u2_input)
             else:
-                x2 = self.unet2(u2_input, decoder_additions=tuple(additions))
+                x2 = self._run_u2(u2_input, decoder_additions=tuple(additions))
 
             return x1, x2, saliency
 
         if self.cross_stage_bridge == 'none':
             u1_input, spatial_size = self._u1_input(x)
             x1 = self._crop_to_input(self.unet1(u1_input), spatial_size)
-            x2 = self.unet2(torch.cat([x, x1], dim=1))
+            x2 = self._run_u2(torch.cat([x, x1], dim=1))
         else:
             x1, u1_decoder_features = self.unet1(x, return_decoder_features=True)
             additions = self._build_bridge_additions(u1_decoder_features)
-            x2 = self.unet2(
+            x2 = self._run_u2(
                 torch.cat([x, x1], dim=1),
                 decoder_additions=tuple(additions))
 
@@ -419,7 +459,7 @@ class wnet(torch.nn.Module):
 def get_arch(model_name, in_c=3, n_classes=1,
              cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
              structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
-             fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False):
+             fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False, spectral_gate='none'):
 
     if fr_lite:
         u2_arch = 'fr_multi'
@@ -431,6 +471,8 @@ def get_arch(model_name, in_c=3, n_classes=1,
     u2_arch, fr_u2_base_channels, fr_u2_dilations = validate_u2_arch(
         u2_arch, fr_u2_base_channels, fr_u2_dilations, model_name,
         cross_stage_bridge, fr_lite=fr_lite)
+    spectral_gate = validate_spectral_gate(
+        spectral_gate, model_name, u2_arch=u2_arch, fr_lite=fr_lite)
 
     if model_name == 'unet':
         model = unet(in_c=in_c, n_classes=n_classes, layers=[8,16,32], conv_bridge=True, shortcut=True)
@@ -441,13 +483,15 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       cross_stage_bridge=cross_stage_bridge, cross_stage_bridge_scales=scales,
                       cross_stage_bridge_init=init, structural_saliency=structural_saliency,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
-                      fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite)
+                      fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
+                      spectral_gate=spectral_gate)
     elif model_name == 'big_wnet':
         model = wnet(in_c=in_c, n_classes=n_classes, layers=[8,16,32,64], conv_bridge=True, shortcut=True,
                       cross_stage_bridge=cross_stage_bridge, cross_stage_bridge_scales=scales,
                       cross_stage_bridge_init=init, structural_saliency=structural_saliency,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
-                      fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite)
+                      fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
+                      spectral_gate=spectral_gate)
 
     else: sys.exit('not a valid model_name, check models.get_model.py')
 

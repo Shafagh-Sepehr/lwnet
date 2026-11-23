@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from models.get_model import (
     get_arch, get_arch_options, validate_cross_stage_bridge,
-    validate_structural_saliency, validate_u2_arch,
+    validate_structural_saliency, validate_u2_arch, validate_spectral_gate,
 )
 
 from utils.get_loaders import get_train_val_loaders
@@ -157,6 +157,10 @@ parser.add_argument('--cross_stage_bridge_scales', type=str, default='all',
                     help='all or a comma-separated subset of quarter,half,full')
 parser.add_argument('--cross_stage_bridge_init', type=float, default=0.0,
                     help='initial raw bridge gate value; A1 default is exactly 0.0')
+
+# Opt-in zero-initialized residual spectral gate at the U2 encoder bottleneck.
+parser.add_argument('--spectral_gate', choices=['none', 'fft', 'gap', 'phase'], default='none',
+                    help='U2-bottleneck spectral-gate adapter variant; none keeps the baseline path')
 
 
 def compare_op(metric):
@@ -546,6 +550,12 @@ if __name__ == '__main__':
     except ValueError as e:
         parser.error(str(e))
 
+    try:
+        args.spectral_gate = validate_spectral_gate(
+            args.spectral_gate, args.model_name, u2_arch=args.u2_arch, fr_lite=args.fr_lite)
+    except ValueError as e:
+        parser.error(str(e))
+
     # Fail fast on invalid/non-finite damped-cosine numbers before any model or
     # optimizer is created; the full T/P-dependent validation runs later.
     if args.scheduler == 'damped_cosine':
@@ -758,6 +768,7 @@ if __name__ == '__main__':
     print('  cross_stage_bridge={} scales={} init={}'.format(
         args.cross_stage_bridge, args.cross_stage_bridge_scales, args.cross_stage_bridge_init))
     print('  structural_saliency={}'.format(args.structural_saliency))
+    print('  spectral_gate={}'.format(args.spectral_gate))
     print('  trainable_params={}'.format(
         sum(p.numel() for p in model.parameters() if p.requires_grad)))
     optimizer = torch.optim.Adam(model.parameters(), lr=max_lr)

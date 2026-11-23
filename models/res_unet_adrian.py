@@ -119,12 +119,14 @@ class UNet(nn.Module):
 
         self.final = nn.Conv2d(layers[0], n_classes, kernel_size=1)
 
-    def encode(self, x):
+    def encode(self, x, bottleneck_adapter=None):
         x = self.first(x)
         down_activations = []
         for down in self.down_path:
             down_activations.append(x)
             x = down(x)
+        if bottleneck_adapter is not None:
+            x = bottleneck_adapter(x)
         down_activations.reverse()
         return x, tuple(down_activations)
 
@@ -152,8 +154,9 @@ class UNet(nn.Module):
             return logits, tuple(decoder_features)
         return logits
 
-    def forward(self, x, return_decoder_features=False, decoder_additions=None):
-        x, skips = self.encode(x)
+    def forward(self, x, return_decoder_features=False, decoder_additions=None,
+                bottleneck_adapter=None):
+        x, skips = self.encode(x, bottleneck_adapter=bottleneck_adapter)
         return self.decode(
             x,
             skips,
