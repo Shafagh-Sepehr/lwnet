@@ -8,6 +8,7 @@ from .cross_gate_fusion import FUSION_TYPES, build_cross_gate_fusion
 from .proto_gate import PROTO_GATE_TYPES, build_proto_gate
 from .dwt_fusion import DWT_FUSION_TYPES, DWT_STAGE_NAME, build_dwt_fusion
 from .spectral_gate import SpectralGate, SPECTRAL_GATE_TYPES
+from .msfpm_lite import MSFPMLite, MSFPM_LITE_TYPES
 from .dsea_fusion import DSEAFusion, DSEA_FUSION_TYPES
 
 import torch
@@ -291,6 +292,30 @@ def validate_spectral_gate(spectral_gate, model_name, u2_arch='unet', fr_lite=Fa
     return spectral_gate
 
 
+def validate_msfpm_lite(msfpm_lite, model_name, spectral_gate='none', u2_arch='unet',
+                        fr_lite=False):
+    """Validate the optional U2-bottleneck multi-scale spectral block settings."""
+    if msfpm_lite not in MSFPM_LITE_TYPES:
+        raise ValueError('msfpm_lite must be one of {}, got {!r}'.format(
+            MSFPM_LITE_TYPES, msfpm_lite))
+    if msfpm_lite == 'none':
+        return 'none'
+    if spectral_gate not in (None, 'none'):
+        raise ValueError(
+            'msfpm_lite and spectral_gate both target the U2 bottleneck seam; '
+            'enable at most one')
+    if model_name != 'wnet':
+        raise ValueError(
+            'msfpm_lite is budgeted for the 32-channel U2 bottleneck (model_name '
+            '"wnet"); at 64 channels (big_wnet) the slim module costs 79,025 '
+            'parameters and exceeds the 25,000 module budget')
+    if fr_lite or u2_arch != 'unet':
+        raise ValueError(
+            'msfpm_lite is not supported with the full-resolution multi-resolution U2; '
+            'use u2_arch="unet"')
+    return msfpm_lite
+
+
 def validate_dsea_fusion(dsea_fusion, model_name, u2_arch='unet', fr_lite=False):
     """Validate the optional U1->U2 half-scale two-input fusion settings."""
     if dsea_fusion not in DSEA_FUSION_TYPES:
@@ -329,6 +354,7 @@ def get_arch_options(cfg):
         'proto_gate': get('proto_gate', 'none'),
         'dwt_fusion': get('dwt_fusion', 'none'),
         'spectral_gate': get('spectral_gate', 'none'),
+        'msfpm_lite': get('msfpm_lite', 'none'),
         'dsea_fusion': get('dsea_fusion', 'none'),
     }
 
@@ -436,8 +462,12 @@ class wnet(torch.nn.Module):
                  structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
                  fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
                  cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
-                 spectral_gate='none', dsea_fusion='none'):
+                 spectral_gate='none', msfpm_lite='none', dsea_fusion='none'):
         super(wnet, self).__init__()
+        if spectral_gate != 'none' and msfpm_lite != 'none':
+            raise ValueError(
+                'msfpm_lite and spectral_gate both target the U2 bottleneck seam; '
+                'enable at most one')
         if fr_lite:
             if len(layers) != 3:
                 raise ValueError('FR-WNet-Lite requires the three-level wnet architecture.')
@@ -495,6 +525,16 @@ class wnet(torch.nn.Module):
             rng_state = torch.get_rng_state()
             try:
                 self.spectral_gate = SpectralGate(layers[-1], spectral_gate)
+            finally:
+                torch.set_rng_state(rng_state)
+
+        self.msfpm_lite = None
+        if msfpm_lite != 'none':
+            # Same RNG-isolation policy as the spectral gate: opt-in adapter
+            # construction must not shift later initialization or augmentation.
+            rng_state = torch.get_rng_state()
+            try:
+                self.msfpm_lite = MSFPMLite(layers[-1], msfpm_lite)
             finally:
                 torch.set_rng_state(rng_state)
 
@@ -672,6 +712,8 @@ class wnet(torch.nn.Module):
             kwargs['bottleneck_transform'] = self.dwt_fusion_module
         if self.spectral_gate is not None:
             kwargs['bottleneck_adapter'] = self.spectral_gate
+        elif self.msfpm_lite is not None:
+            kwargs['bottleneck_adapter'] = self.msfpm_lite
         return kwargs
 
     def _u2_forward(self, u2_input, u1_decoder_features):
@@ -750,6 +792,8 @@ class wnet(torch.nn.Module):
             deltas['dwt_fusion'] = _count(self.dwt_fusion_module)
         if self.spectral_gate is not None:
             deltas['spectral_gate'] = _count(self.spectral_gate)
+        if self.msfpm_lite is not None:
+            deltas['msfpm_lite'] = _count(self.msfpm_lite)
         if self.dsea_fusion is not None:
             deltas['dsea_fusion'] = _count(self.dsea_fusion)
         return deltas
@@ -774,7 +818,7 @@ def get_arch(model_name, in_c=3, n_classes=1,
              structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
              fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
              cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
-             spectral_gate='none', dsea_fusion='none'):
+             spectral_gate='none', msfpm_lite='none', dsea_fusion='none'):
 
     if fr_lite:
         u2_arch = 'fr_multi'
@@ -792,6 +836,9 @@ def get_arch(model_name, in_c=3, n_classes=1,
     dwt_fusion = validate_dwt_fusion(dwt_fusion, model_name, u2_arch)
     spectral_gate = validate_spectral_gate(
         spectral_gate, model_name, u2_arch=u2_arch, fr_lite=fr_lite)
+    msfpm_lite = validate_msfpm_lite(
+        msfpm_lite, model_name, spectral_gate=spectral_gate,
+        u2_arch=u2_arch, fr_lite=fr_lite)
     dsea_fusion = validate_dsea_fusion(
         dsea_fusion, model_name, u2_arch=u2_arch, fr_lite=fr_lite)
 
@@ -807,7 +854,7 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
                       cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
                       dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
-                      dsea_fusion=dsea_fusion)
+                      msfpm_lite=msfpm_lite, dsea_fusion=dsea_fusion)
     elif model_name == 'big_wnet':
         model = wnet(in_c=in_c, n_classes=n_classes, layers=[8,16,32,64], conv_bridge=True, shortcut=True,
                       cross_stage_bridge=cross_stage_bridge, cross_stage_bridge_scales=scales,
@@ -816,7 +863,7 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
                       cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
                       dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
-                      dsea_fusion=dsea_fusion)
+                      msfpm_lite=msfpm_lite, dsea_fusion=dsea_fusion)
 
     else: sys.exit('not a valid model_name, check models.get_model.py')
 

@@ -11,7 +11,7 @@ from models.get_model import (
     get_arch, get_arch_options, validate_cross_stage_bridge,
     validate_structural_saliency, validate_u2_arch, validate_cross_gate_fusion,
     validate_proto_gate, validate_dwt_fusion, validate_spectral_gate,
-    validate_dsea_fusion, format_param_budget,
+    validate_msfpm_lite, validate_dsea_fusion, format_param_budget,
 )
 
 from utils.get_loaders import get_train_val_loaders
@@ -184,6 +184,11 @@ parser.add_argument('--dwt_fusion', choices=['none', 'dwt', 'plain'],
 # Opt-in zero-initialized residual spectral gate at the U2 encoder bottleneck.
 parser.add_argument('--spectral_gate', choices=['none', 'fft', 'gap', 'phase'], default='none',
                     help='U2-bottleneck spectral-gate adapter variant; none keeps the baseline path')
+
+# Opt-in multi-scale dilated + magnitude-gated spectral block at the same U2
+# bottleneck seam; mutually exclusive with --spectral_gate.
+parser.add_argument('--msfpm_lite', choices=['none', 'fft', 'plain'], default='none',
+                    help='U2-bottleneck MSFPM-lite variant; none keeps the baseline path')
 
 # Opt-in corrected DSEA-derived / iAFF-family two-input fusion at the
 # U1->U2 half-scale decoder bridge.
@@ -587,6 +592,9 @@ if __name__ == '__main__':
             args.dwt_fusion, args.model_name, args.u2_arch)
         args.spectral_gate = validate_spectral_gate(
             args.spectral_gate, args.model_name, u2_arch=args.u2_arch, fr_lite=args.fr_lite)
+        args.msfpm_lite = validate_msfpm_lite(
+            args.msfpm_lite, args.model_name, spectral_gate=args.spectral_gate,
+            u2_arch=args.u2_arch, fr_lite=args.fr_lite)
         args.dsea_fusion = validate_dsea_fusion(
             args.dsea_fusion, args.model_name, u2_arch=args.u2_arch, fr_lite=args.fr_lite)
     except ValueError as e:
@@ -810,6 +818,7 @@ if __name__ == '__main__':
         'u2_bottleneck' if args.dwt_fusion != 'none' else 'off'))
     print('  structural_saliency={}'.format(args.structural_saliency))
     print('  spectral_gate={}'.format(args.spectral_gate))
+    print('  msfpm_lite={}'.format(args.msfpm_lite))
     print('  dsea_fusion={}'.format(args.dsea_fusion))
     print('  trainable_params={}'.format(
         sum(p.numel() for p in model.parameters() if p.requires_grad)))
