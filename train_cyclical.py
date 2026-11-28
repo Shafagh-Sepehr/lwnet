@@ -10,7 +10,8 @@ import torch.nn.functional as F
 from models.get_model import (
     get_arch, get_arch_options, validate_cross_stage_bridge,
     validate_structural_saliency, validate_u2_arch, validate_cross_gate_fusion,
-    validate_proto_gate, validate_dwt_fusion,
+    validate_proto_gate, validate_dwt_fusion, validate_spectral_gate,
+    validate_dsea_fusion, format_param_budget,
 )
 
 from utils.get_loaders import get_train_val_loaders
@@ -179,6 +180,15 @@ parser.add_argument('--dwt_fusion', choices=['none', 'dwt', 'plain'],
                     default='none',
                     help='U2 bottleneck Haar-DWT variant: dwt (headline split/fuse) or '
                          'plain (matched-parameter concat control)')
+
+# Opt-in zero-initialized residual spectral gate at the U2 encoder bottleneck.
+parser.add_argument('--spectral_gate', choices=['none', 'fft', 'gap', 'phase'], default='none',
+                    help='U2-bottleneck spectral-gate adapter variant; none keeps the baseline path')
+
+# Opt-in corrected DSEA-derived / iAFF-family two-input fusion at the
+# U1->U2 half-scale decoder bridge.
+parser.add_argument('--dsea_fusion', choices=['none', 'corrected', 'plain'], default='none',
+                    help='half-scale U1/U2 cross-gated fusion variant; none keeps the baseline path')
 
 
 def compare_op(metric):
@@ -571,18 +581,14 @@ if __name__ == '__main__':
     try:
         args.cross_gate_fusion = validate_cross_gate_fusion(
             args.cross_gate_fusion, args.model_name, args.u2_arch)
-    except ValueError as e:
-        parser.error(str(e))
-
-    try:
         args.proto_gate = validate_proto_gate(
             args.proto_gate, args.model_name, args.u2_arch)
-    except ValueError as e:
-        parser.error(str(e))
-
-    try:
         args.dwt_fusion = validate_dwt_fusion(
             args.dwt_fusion, args.model_name, args.u2_arch)
+        args.spectral_gate = validate_spectral_gate(
+            args.spectral_gate, args.model_name, u2_arch=args.u2_arch, fr_lite=args.fr_lite)
+        args.dsea_fusion = validate_dsea_fusion(
+            args.dsea_fusion, args.model_name, u2_arch=args.u2_arch, fr_lite=args.fr_lite)
     except ValueError as e:
         parser.error(str(e))
 
@@ -803,8 +809,12 @@ if __name__ == '__main__':
         args.dwt_fusion,
         'u2_bottleneck' if args.dwt_fusion != 'none' else 'off'))
     print('  structural_saliency={}'.format(args.structural_saliency))
+    print('  spectral_gate={}'.format(args.spectral_gate))
+    print('  dsea_fusion={}'.format(args.dsea_fusion))
     print('  trainable_params={}'.format(
         sum(p.numel() for p in model.parameters() if p.requires_grad)))
+    if model_name == 'wnet':
+        print('  ' + format_param_budget(model.parameter_budget()))
     optimizer = torch.optim.Adam(model.parameters(), lr=max_lr)
 
     # Structural-saliency target builder is constructed once, on the

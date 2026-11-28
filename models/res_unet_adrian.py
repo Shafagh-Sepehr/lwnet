@@ -119,12 +119,16 @@ class UNet(nn.Module):
 
         self.final = nn.Conv2d(layers[0], n_classes, kernel_size=1)
 
-    def encode(self, x, bottleneck_transform=None):
+    def encode(self, x, bottleneck_transform=None, bottleneck_adapter=None):
         x = self.first(x)
         down_activations = []
         for down in self.down_path:
             down_activations.append(x)
             x = down(x)
+        # Two opt-in modules claim the U2 encoder bottleneck.  They compose in
+        # a fixed order: the Haar-DWT split/fuse transform first, then the
+        # spectral-gate adapter on the reconstructed bottleneck.  Both are
+        # exactly the identity when disabled and in their enabled-at-init form.
         if bottleneck_transform is not None:
             transformed = bottleneck_transform(x)
             if transformed.shape != x.shape:
@@ -132,11 +136,14 @@ class UNet(nn.Module):
                     'bottleneck transform shape mismatch: {} vs {}'.format(
                         tuple(transformed.shape), tuple(x.shape)))
             x = transformed
+        if bottleneck_adapter is not None:
+            x = bottleneck_adapter(x)
         down_activations.reverse()
         return x, tuple(down_activations)
 
     def decode(self, x, down_activations, return_decoder_features=False, decoder_additions=None,
-               decoder_fusions=None, decoder_fusion_inputs=None, decoder_gates=None):
+               decoder_fusions=None, decoder_fusion_inputs=None, decoder_gates=None,
+               stage_fusion=None, stage_fusion_index=0, stage_fusion_input=None):
         if decoder_additions is not None and len(decoder_additions) != len(self.up_path):
             raise ValueError('decoder_additions must match the number of decoder stages')
         if decoder_fusions is not None:
@@ -170,6 +177,20 @@ class UNet(nn.Module):
                                 i, tuple(fusion_input.shape), tuple(x.shape)))
                     x = fusion(x, fusion_input)
 
+            # Optional two-input fusion at one decoder stage.  It runs after
+            # any cross-stage addition, so it consumes the post-A1 feature.
+            # When the FDPR cross-gate fusion also targets this stage it runs
+            # first, so the DSEA fusion composes on its output.
+            if stage_fusion is not None and i == stage_fusion_index:
+                if stage_fusion_input is None:
+                    raise ValueError(
+                        'stage_fusion at decoder stage {} requires stage_fusion_input'.format(i))
+                if stage_fusion_input.shape[-2:] != x.shape[-2:]:
+                    raise RuntimeError(
+                        'stage fusion spatial mismatch at decoder stage {}: {} vs {}'.format(
+                            i, tuple(stage_fusion_input.shape[-2:]), tuple(x.shape[-2:])))
+                x = stage_fusion(x, stage_fusion_input)
+
             if decoder_gates is not None:
                 gate = decoder_gates[i]
                 if gate is not None:
@@ -184,8 +205,10 @@ class UNet(nn.Module):
 
     def forward(self, x, return_decoder_features=False, decoder_additions=None,
                 decoder_fusions=None, decoder_fusion_inputs=None, decoder_gates=None,
-                bottleneck_transform=None):
-        x, skips = self.encode(x, bottleneck_transform=bottleneck_transform)
+                bottleneck_transform=None, bottleneck_adapter=None, stage_fusion=None,
+                stage_fusion_index=0, stage_fusion_input=None):
+        x, skips = self.encode(x, bottleneck_transform=bottleneck_transform,
+                               bottleneck_adapter=bottleneck_adapter)
         return self.decode(
             x,
             skips,
@@ -194,6 +217,9 @@ class UNet(nn.Module):
             decoder_fusions=decoder_fusions,
             decoder_fusion_inputs=decoder_fusion_inputs,
             decoder_gates=decoder_gates,
+            stage_fusion=stage_fusion,
+            stage_fusion_index=stage_fusion_index,
+            stage_fusion_input=stage_fusion_input,
         )
 
 

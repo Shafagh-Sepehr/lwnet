@@ -7,6 +7,8 @@ from .fr_u2_lite import FullResolutionMultiResU2Lite
 from .cross_gate_fusion import FUSION_TYPES, build_cross_gate_fusion
 from .proto_gate import PROTO_GATE_TYPES, build_proto_gate
 from .dwt_fusion import DWT_FUSION_TYPES, DWT_STAGE_NAME, build_dwt_fusion
+from .spectral_gate import SpectralGate, SPECTRAL_GATE_TYPES
+from .dsea_fusion import DSEAFusion, DSEA_FUSION_TYPES
 
 import torch
 import torch.nn.functional as F
@@ -16,6 +18,13 @@ import torch.nn.functional as F
 SCALE_ORDER = ['quarter', 'half', 'full']
 BRIDGE_TYPES = ['none', 'scalar', 'channel']
 U2_ARCHS = ['unet', 'fr_multi']
+
+# D024: the retained compound reference has 83,519 trainable parameters and
+# the combined-stack budget caps the total at 150,000.  The budget applies to
+# the W-Net reference family (model_name='wnet'); other architectures are not
+# part of the D024 arithmetic and are left unchanged.
+REFERENCE_COMPOUND_PARAMS = 83519
+MAX_TOTAL_PARAMS = 150000
 
 
 def _supported_scales(model_name):
@@ -172,6 +181,43 @@ def validate_dwt_fusion(dwt_fusion, model_name, u2_arch):
     return dwt_fusion
 
 
+def validate_param_budget(model, max_total=MAX_TOTAL_PARAMS,
+                          reference_params=REFERENCE_COMPOUND_PARAMS):
+    """Enforce the D024 total-parameter cap on the combined W-Net stack.
+
+    The total is the 83,519-parameter compound reference plus the parameter
+    delta of every enabled opt-in module.  Raises ``ValueError`` when the
+    total exceeds ``max_total``; returns the budget report otherwise.
+    """
+    if not hasattr(model, 'parameter_budget'):
+        return None
+    report = model.parameter_budget(reference_params=reference_params)
+    report['max_total'] = int(max_total)
+    if report['total'] > report['max_total']:
+        enabled = ', '.join(sorted(report['deltas'])) or 'none'
+        raise ValueError(
+            'D024 parameter budget exceeded: reference {} + enabled opt-in '
+            'deltas {} = {} > {} (enabled modules: {})'.format(
+                report['reference'], report['delta_total'], report['total'],
+                report['max_total'], enabled))
+    return report
+
+
+def format_param_budget(report):
+    """One-line, log-ready summary of a parameter-budget report."""
+    if report is None:
+        return 'param_budget: n/a'
+    enabled = ','.join(
+        '{}={}'.format(name, count)
+        for name, count in sorted(report['deltas'].items())) or 'none'
+    return ('param_budget: reference={reference} enabled=({enabled}) '
+            'delta={delta_total} total={total} max_total={max_total} '
+            'trainable={trainable}').format(
+                reference=report['reference'], enabled=enabled,
+                delta_total=report['delta_total'], total=report['total'],
+                max_total=report['max_total'], trainable=report['trainable'])
+
+
 def validate_u2_arch(u2_arch, fr_u2_base_channels, fr_u2_dilations,
                      model_name, cross_stage_bridge, fr_lite=False):
     if u2_arch not in U2_ARCHS:
@@ -227,6 +273,42 @@ def validate_u2_arch(u2_arch, fr_u2_base_channels, fr_u2_dilations,
     return u2_arch, base_channels, dilations
 
 
+def validate_spectral_gate(spectral_gate, model_name, u2_arch='unet', fr_lite=False):
+    """Validate the optional U2-bottleneck spectral-gate adapter settings."""
+    if spectral_gate not in SPECTRAL_GATE_TYPES:
+        raise ValueError('spectral_gate must be one of {}, got {!r}'.format(
+            SPECTRAL_GATE_TYPES, spectral_gate))
+    if spectral_gate == 'none':
+        return 'none'
+    if model_name not in ('wnet', 'big_wnet'):
+        raise ValueError(
+            'spectral_gate requires the W-Net U2 encoder (model_name wnet or big_wnet), '
+            'got {!r}'.format(model_name))
+    if fr_lite or u2_arch != 'unet':
+        raise ValueError(
+            'spectral_gate is not supported with the full-resolution multi-resolution U2; '
+            'use u2_arch="unet"')
+    return spectral_gate
+
+
+def validate_dsea_fusion(dsea_fusion, model_name, u2_arch='unet', fr_lite=False):
+    """Validate the optional U1->U2 half-scale two-input fusion settings."""
+    if dsea_fusion not in DSEA_FUSION_TYPES:
+        raise ValueError('dsea_fusion must be one of {}, got {!r}'.format(
+            DSEA_FUSION_TYPES, dsea_fusion))
+    if dsea_fusion == 'none':
+        return 'none'
+    if model_name not in ('wnet', 'big_wnet'):
+        raise ValueError(
+            'dsea_fusion requires the W-Net U1/U2 pair (model_name wnet or big_wnet), '
+            'got {!r}'.format(model_name))
+    if fr_lite or u2_arch != 'unet':
+        raise ValueError(
+            'dsea_fusion is not supported with the full-resolution multi-resolution U2; '
+            'use u2_arch="unet"')
+    return dsea_fusion
+
+
 def get_arch_options(cfg):
     if cfg is None:
         cfg = {}
@@ -246,6 +328,8 @@ def get_arch_options(cfg):
         'cross_gate_fusion': get('cross_gate_fusion', 'none'),
         'proto_gate': get('proto_gate', 'none'),
         'dwt_fusion': get('dwt_fusion', 'none'),
+        'spectral_gate': get('spectral_gate', 'none'),
+        'dsea_fusion': get('dsea_fusion', 'none'),
     }
 
 
@@ -350,8 +434,9 @@ class wnet(torch.nn.Module):
     def __init__(self, n_classes=1, in_c=3, layers=(8,16,32), conv_bridge=True, shortcut=True, mode='train',
                  cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
                  structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
-                 fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False, cross_gate_fusion='none',
-                 proto_gate='none', dwt_fusion='none'):
+                 fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
+                 cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
+                 spectral_gate='none', dsea_fusion='none'):
         super(wnet, self).__init__()
         if fr_lite:
             if len(layers) != 3:
@@ -401,6 +486,18 @@ class wnet(torch.nn.Module):
                 )
         else:
             raise ValueError('unsupported u2_arch {!r}'.format(u2_arch))
+
+        self.spectral_gate = None
+        if spectral_gate != 'none':
+            # This adapter is opt-in.  Saving and restoring the global torch RNG
+            # state around this construction keeps later initialization and the
+            # training augmentation stream identical to the disabled path.
+            rng_state = torch.get_rng_state()
+            try:
+                self.spectral_gate = SpectralGate(layers[-1], spectral_gate)
+            finally:
+                torch.set_rng_state(rng_state)
+
         self.n_classes = n_classes
         self.mode = mode
         self.u2_arch = u2_arch
@@ -425,6 +522,25 @@ class wnet(torch.nn.Module):
 
         decoder_channels = list(reversed(layers))[1:]
         scale_names = SCALE_ORDER[-len(decoder_channels):]
+
+        self.dsea_fusion = None
+        self.dsea_fusion_stage_index = None
+        if dsea_fusion != 'none':
+            # The fusion is inserted at the half-scale decoder stage (16
+            # channels for both wnet and big_wnet) and consumes the post-A1
+            # U2 decoder feature.  Save/restore the global torch RNG around
+            # construction so the disabled path and the later training
+            # augmentation stream are unchanged.
+            if 'half' not in scale_names:
+                raise ValueError('dsea_fusion requires a decoder half-scale stage')
+            stage_index = scale_names.index('half')
+            rng_state = torch.get_rng_state()
+            try:
+                self.dsea_fusion = DSEAFusion(
+                    decoder_channels[stage_index], dsea_fusion)
+            finally:
+                torch.set_rng_state(rng_state)
+            self.dsea_fusion_stage_index = stage_index
 
         if isinstance(cross_stage_bridge_scales, (list, tuple)):
             selected = [str(s).strip() for s in cross_stage_bridge_scales]
@@ -526,7 +642,9 @@ class wnet(torch.nn.Module):
         return additions
 
     def _needs_u1_decoder_features(self):
-        return self.cross_stage_bridge != 'none' or self.cross_gate_fusion != 'none'
+        return (self.cross_stage_bridge != 'none'
+                or self.cross_gate_fusion != 'none'
+                or self.dsea_fusion is not None)
 
     def _build_decoder_kwargs(self, u1_decoder_features):
         kwargs = {}
@@ -538,6 +656,13 @@ class wnet(torch.nn.Module):
             fusions[self.fusion_stage_index] = self.fusion_modules['half']
             kwargs['decoder_fusions'] = tuple(fusions)
             kwargs['decoder_fusion_inputs'] = tuple(u1_decoder_features)
+        if self.dsea_fusion is not None:
+            if u1_decoder_features is None:
+                raise RuntimeError('dsea fusion requires U1 decoder features')
+            kwargs['stage_fusion'] = self.dsea_fusion
+            kwargs['stage_fusion_index'] = self.dsea_fusion_stage_index
+            kwargs['stage_fusion_input'] = \
+                u1_decoder_features[self.dsea_fusion_stage_index]
         if self.proto_gate != 'none':
             gates = [None] * len(self.unet2.up_path)
             for stage_index, scale_name in self.proto_gate_stage_names.items():
@@ -545,6 +670,8 @@ class wnet(torch.nn.Module):
             kwargs['decoder_gates'] = tuple(gates)
         if self.dwt_fusion != 'none':
             kwargs['bottleneck_transform'] = self.dwt_fusion_module
+        if self.spectral_gate is not None:
+            kwargs['bottleneck_adapter'] = self.spectral_gate
         return kwargs
 
     def _u2_forward(self, u2_input, u1_decoder_features):
@@ -567,14 +694,14 @@ class wnet(torch.nn.Module):
                     bottleneck, u1_skips, return_decoder_features=True)
             else:
                 x1 = self.unet1.decode(bottleneck, u1_skips)
+                u1_decoder_features = None
 
             saliency = self.saliency_decoder(bottleneck, u1_skips)
             x1 = self._crop_to_input(x1, spatial_size)
             saliency = self._crop_to_input(saliency, spatial_size)
 
             u2_input = torch.cat([x, x1], dim=1)
-            x2 = self._u2_forward(
-                u2_input, u1_decoder_features if needs_features else None)
+            x2 = self._u2_forward(u2_input, u1_decoder_features)
 
             return x1, x2, saliency
 
@@ -609,12 +736,45 @@ class wnet(torch.nn.Module):
                 }
         return summary
 
+    def opt_in_param_deltas(self):
+        """Trainable-parameter delta contributed by every enabled module."""
+        def _count(module):
+            return sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+        deltas = {}
+        if self.cross_gate_fusion != 'none':
+            deltas['cross_gate_fusion'] = _count(self.fusion_modules)
+        if self.proto_gate != 'none':
+            deltas['proto_gate'] = _count(self.proto_gate_modules)
+        if self.dwt_fusion != 'none':
+            deltas['dwt_fusion'] = _count(self.dwt_fusion_module)
+        if self.spectral_gate is not None:
+            deltas['spectral_gate'] = _count(self.spectral_gate)
+        if self.dsea_fusion is not None:
+            deltas['dsea_fusion'] = _count(self.dsea_fusion)
+        return deltas
+
+    def parameter_budget(self, reference_params=REFERENCE_COMPOUND_PARAMS):
+        """D024 budget report: reference + enabled module deltas vs. cap."""
+        deltas = self.opt_in_param_deltas()
+        delta_total = sum(deltas.values())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        return {
+            'reference': int(reference_params),
+            'deltas': deltas,
+            'delta_total': delta_total,
+            'total': int(reference_params) + delta_total,
+            'max_total': int(MAX_TOTAL_PARAMS),
+            'trainable': trainable,
+        }
+
 
 def get_arch(model_name, in_c=3, n_classes=1,
              cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
              structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
-             fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False, cross_gate_fusion='none',
-             proto_gate='none', dwt_fusion='none'):
+             fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
+             cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
+             spectral_gate='none', dsea_fusion='none'):
 
     if fr_lite:
         u2_arch = 'fr_multi'
@@ -630,6 +790,10 @@ def get_arch(model_name, in_c=3, n_classes=1,
         cross_gate_fusion, model_name, u2_arch)
     proto_gate = validate_proto_gate(proto_gate, model_name, u2_arch)
     dwt_fusion = validate_dwt_fusion(dwt_fusion, model_name, u2_arch)
+    spectral_gate = validate_spectral_gate(
+        spectral_gate, model_name, u2_arch=u2_arch, fr_lite=fr_lite)
+    dsea_fusion = validate_dsea_fusion(
+        dsea_fusion, model_name, u2_arch=u2_arch, fr_lite=fr_lite)
 
     if model_name == 'unet':
         model = unet(in_c=in_c, n_classes=n_classes, layers=[8,16,32], conv_bridge=True, shortcut=True)
@@ -642,7 +806,8 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
                       cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
-                      dwt_fusion=dwt_fusion)
+                      dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
+                      dsea_fusion=dsea_fusion)
     elif model_name == 'big_wnet':
         model = wnet(in_c=in_c, n_classes=n_classes, layers=[8,16,32,64], conv_bridge=True, shortcut=True,
                       cross_stage_bridge=cross_stage_bridge, cross_stage_bridge_scales=scales,
@@ -650,9 +815,13 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
                       cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
-                      dwt_fusion=dwt_fusion)
+                      dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
+                      dsea_fusion=dsea_fusion)
 
     else: sys.exit('not a valid model_name, check models.get_model.py')
+
+    if model_name == 'wnet':
+        validate_param_budget(model)
 
     return model
 if __name__ == '__main__':
