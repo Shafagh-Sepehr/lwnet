@@ -10,8 +10,9 @@ import torch.nn.functional as F
 from models.get_model import (
     get_arch, get_arch_options, validate_cross_stage_bridge,
     validate_structural_saliency, validate_u2_arch, validate_cross_gate_fusion,
-    validate_proto_gate, validate_dwt_fusion, validate_spectral_gate,
-    validate_msfpm_lite, validate_dsea_fusion, format_param_budget,
+    validate_sarf_fusion, validate_proto_gate, validate_dwt_fusion,
+    validate_spectral_gate, validate_msfpm_lite, validate_dsea_fusion,
+    format_param_budget,
 )
 
 from utils.get_loaders import get_train_val_loaders
@@ -166,6 +167,13 @@ parser.add_argument('--cross_gate_fusion', choices=['none', 'corrected', 'plain'
                     default='none',
                     help='U1->U2 half-scale fusion variant: corrected (C3-corrected), '
                          'plain (matched-budget control), or literal (CFF-literal comparator)')
+
+# Opt-in U1-to-U2 half-scale SARF-style complementary gated fusion (ticket 31).
+# Mutually exclusive with --cross_gate_fusion at the same bridge.
+parser.add_argument('--sarf_fusion', choices=['none', 'corrected', 'plain'],
+                    default='none',
+                    help='U1->U2 half-scale SARF-style fusion variant: corrected '
+                         '(complementary gates) or plain (matched-budget control)')
 
 # Opt-in U2 decoder prototype channel gate (FDPR C2-corrected prose intent).
 # 'se' is the amplification-only control proxy; 'plain' is the matched conv control.
@@ -586,6 +594,8 @@ if __name__ == '__main__':
     try:
         args.cross_gate_fusion = validate_cross_gate_fusion(
             args.cross_gate_fusion, args.model_name, args.u2_arch)
+        args.sarf_fusion = validate_sarf_fusion(
+            args.sarf_fusion, args.cross_gate_fusion, args.model_name, args.u2_arch)
         args.proto_gate = validate_proto_gate(
             args.proto_gate, args.model_name, args.u2_arch)
         args.dwt_fusion = validate_dwt_fusion(
@@ -812,6 +822,7 @@ if __name__ == '__main__':
     print('  cross_stage_bridge={} scales={} init={}'.format(
         args.cross_stage_bridge, args.cross_stage_bridge_scales, args.cross_stage_bridge_init))
     print('  cross_gate_fusion={}'.format(args.cross_gate_fusion))
+    print('  sarf_fusion={}'.format(args.sarf_fusion))
     print('  proto_gate={}'.format(args.proto_gate))
     print('  dwt_fusion={} stage={}'.format(
         args.dwt_fusion,

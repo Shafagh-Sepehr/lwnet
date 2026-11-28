@@ -5,6 +5,7 @@ from .res_unet_adrian import AuxiliarySaliencyDecoder
 from .fr_u2 import FullResolutionMultiResU2
 from .fr_u2_lite import FullResolutionMultiResU2Lite
 from .cross_gate_fusion import FUSION_TYPES, build_cross_gate_fusion
+from .sarf_fusion import SARF_FUSION_TYPES, build_sarf_fusion
 from .proto_gate import PROTO_GATE_TYPES, build_proto_gate
 from .dwt_fusion import DWT_FUSION_TYPES, DWT_STAGE_NAME, build_dwt_fusion
 from .spectral_gate import SpectralGate, SPECTRAL_GATE_TYPES
@@ -147,6 +148,27 @@ def validate_cross_gate_fusion(cross_gate_fusion, model_name, u2_arch):
             'cross_gate_fusion requires u2_arch="unet"; the FR-U2 variants have no '
             'decoder_additions seam')
     return cross_gate_fusion
+
+
+def validate_sarf_fusion(sarf_fusion, cross_gate_fusion, model_name, u2_arch):
+    """Validate the opt-in U1-to-U2 half-scale SARF-style fusion variant."""
+    if sarf_fusion not in SARF_FUSION_TYPES:
+        raise ValueError('sarf_fusion must be one of {}, got {!r}'.format(
+            SARF_FUSION_TYPES, sarf_fusion))
+    if sarf_fusion == 'none':
+        return sarf_fusion
+    if model_name not in ('wnet', 'big_wnet'):
+        raise ValueError(
+            'sarf_fusion is supported only for model_name "wnet" and "big_wnet"')
+    if u2_arch != 'unet':
+        raise ValueError(
+            'sarf_fusion requires u2_arch="unet"; the FR-U2 variants have no '
+            'decoder_additions seam')
+    if cross_gate_fusion != 'none':
+        raise ValueError(
+            'sarf_fusion and cross_gate_fusion are mutually exclusive at the '
+            'half-scale bridge; enable at most one of them')
+    return sarf_fusion
 
 
 def validate_proto_gate(proto_gate, model_name, u2_arch):
@@ -351,6 +373,7 @@ def get_arch_options(cfg):
         'cross_stage_bridge_init': get('cross_stage_bridge_init', 0.0),
         'structural_saliency': get('structural_saliency', False),
         'cross_gate_fusion': get('cross_gate_fusion', 'none'),
+        'sarf_fusion': get('sarf_fusion', 'none'),
         'proto_gate': get('proto_gate', 'none'),
         'dwt_fusion': get('dwt_fusion', 'none'),
         'spectral_gate': get('spectral_gate', 'none'),
@@ -461,8 +484,9 @@ class wnet(torch.nn.Module):
                  cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
                  structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
                  fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
-                 cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
-                 spectral_gate='none', msfpm_lite='none', dsea_fusion='none'):
+                 cross_gate_fusion='none', sarf_fusion='none', proto_gate='none',
+                 dwt_fusion='none', spectral_gate='none', msfpm_lite='none',
+                 dsea_fusion='none'):
         super(wnet, self).__init__()
         if spectral_gate != 'none' and msfpm_lite != 'none':
             raise ValueError(
@@ -485,6 +509,17 @@ class wnet(torch.nn.Module):
             raise ValueError(
                 'cross_gate_fusion requires u2_arch="unet"; the FR-U2 variants have no '
                 'decoder_additions seam')
+        if sarf_fusion not in SARF_FUSION_TYPES:
+            raise ValueError('sarf_fusion must be one of {}, got {!r}'.format(
+                SARF_FUSION_TYPES, sarf_fusion))
+        if sarf_fusion != 'none' and u2_arch != 'unet':
+            raise ValueError(
+                'sarf_fusion requires u2_arch="unet"; the FR-U2 variants have no '
+                'decoder_additions seam')
+        if sarf_fusion != 'none' and cross_gate_fusion != 'none':
+            raise ValueError(
+                'sarf_fusion and cross_gate_fusion are mutually exclusive at the '
+                'half-scale bridge; enable at most one of them')
         if proto_gate not in PROTO_GATE_TYPES:
             raise ValueError('proto_gate must be one of {}, got {!r}'.format(
                 PROTO_GATE_TYPES, proto_gate))
@@ -547,6 +582,7 @@ class wnet(torch.nn.Module):
         self.cross_stage_bridge_init = cross_stage_bridge_init
         self.structural_saliency = bool(structural_saliency)
         self.cross_gate_fusion = cross_gate_fusion
+        self.sarf_fusion = sarf_fusion
         self.proto_gate = proto_gate
         self.dwt_fusion = dwt_fusion
         self.dwt_stage_name = DWT_STAGE_NAME
@@ -624,6 +660,19 @@ class wnet(torch.nn.Module):
                 self.fusion_modules = fusion_modules
                 self.fusion_stage_index = fusion_stage_index
 
+            # U1-to-U2 half-scale SARF-style complementary gated fusion.
+            # Mutually exclusive with cross_gate_fusion; same construction
+            # bracket so its draws cannot perturb the downstream stream.
+            self.sarf_fusion_modules = None
+            self.sarf_fusion_stage_index = None
+            if sarf_fusion != 'none':
+                sarf_stage_index = scale_names.index('half')
+                sarf_modules = _FusionModuleContainer()
+                sarf_modules.add('half', build_sarf_fusion(
+                    sarf_fusion, decoder_channels[sarf_stage_index]))
+                self.sarf_fusion_modules = sarf_modules
+                self.sarf_fusion_stage_index = sarf_stage_index
+
             # U2 decoder prototype gates: half (16ch) and full (8ch) stages.
             # Also constructed last for the same RNG/state-dict reason.
             self.proto_gate_modules = None
@@ -684,6 +733,7 @@ class wnet(torch.nn.Module):
     def _needs_u1_decoder_features(self):
         return (self.cross_stage_bridge != 'none'
                 or self.cross_gate_fusion != 'none'
+                or self.sarf_fusion != 'none'
                 or self.dsea_fusion is not None)
 
     def _build_decoder_kwargs(self, u1_decoder_features):
@@ -694,6 +744,11 @@ class wnet(torch.nn.Module):
         if self.cross_gate_fusion != 'none':
             fusions = [None] * len(u1_decoder_features)
             fusions[self.fusion_stage_index] = self.fusion_modules['half']
+            kwargs['decoder_fusions'] = tuple(fusions)
+            kwargs['decoder_fusion_inputs'] = tuple(u1_decoder_features)
+        elif self.sarf_fusion != 'none':
+            fusions = [None] * len(u1_decoder_features)
+            fusions[self.sarf_fusion_stage_index] = self.sarf_fusion_modules['half']
             kwargs['decoder_fusions'] = tuple(fusions)
             kwargs['decoder_fusion_inputs'] = tuple(u1_decoder_features)
         if self.dsea_fusion is not None:
@@ -786,6 +841,8 @@ class wnet(torch.nn.Module):
         deltas = {}
         if self.cross_gate_fusion != 'none':
             deltas['cross_gate_fusion'] = _count(self.fusion_modules)
+        if self.sarf_fusion != 'none':
+            deltas['sarf_fusion'] = _count(self.sarf_fusion_modules)
         if self.proto_gate != 'none':
             deltas['proto_gate'] = _count(self.proto_gate_modules)
         if self.dwt_fusion != 'none':
@@ -817,8 +874,9 @@ def get_arch(model_name, in_c=3, n_classes=1,
              cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
              structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
              fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
-             cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
-             spectral_gate='none', msfpm_lite='none', dsea_fusion='none'):
+             cross_gate_fusion='none', sarf_fusion='none', proto_gate='none',
+             dwt_fusion='none', spectral_gate='none', msfpm_lite='none',
+             dsea_fusion='none'):
 
     if fr_lite:
         u2_arch = 'fr_multi'
@@ -832,6 +890,8 @@ def get_arch(model_name, in_c=3, n_classes=1,
         cross_stage_bridge, fr_lite=fr_lite)
     cross_gate_fusion = validate_cross_gate_fusion(
         cross_gate_fusion, model_name, u2_arch)
+    sarf_fusion = validate_sarf_fusion(
+        sarf_fusion, cross_gate_fusion, model_name, u2_arch)
     proto_gate = validate_proto_gate(proto_gate, model_name, u2_arch)
     dwt_fusion = validate_dwt_fusion(dwt_fusion, model_name, u2_arch)
     spectral_gate = validate_spectral_gate(
@@ -852,7 +912,8 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       cross_stage_bridge_init=init, structural_saliency=structural_saliency,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
-                      cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
+                      cross_gate_fusion=cross_gate_fusion,
+                      sarf_fusion=sarf_fusion, proto_gate=proto_gate,
                       dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
                       msfpm_lite=msfpm_lite, dsea_fusion=dsea_fusion)
     elif model_name == 'big_wnet':
@@ -861,7 +922,8 @@ def get_arch(model_name, in_c=3, n_classes=1,
                       cross_stage_bridge_init=init, structural_saliency=structural_saliency,
                       u2_arch=u2_arch, fr_u2_base_channels=fr_u2_base_channels,
                       fr_u2_dilations=fr_u2_dilations, fr_lite=fr_lite,
-                      cross_gate_fusion=cross_gate_fusion, proto_gate=proto_gate,
+                      cross_gate_fusion=cross_gate_fusion,
+                      sarf_fusion=sarf_fusion, proto_gate=proto_gate,
                       dwt_fusion=dwt_fusion, spectral_gate=spectral_gate,
                       msfpm_lite=msfpm_lite, dsea_fusion=dsea_fusion)
 
