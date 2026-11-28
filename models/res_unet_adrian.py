@@ -130,7 +130,8 @@ class UNet(nn.Module):
         down_activations.reverse()
         return x, tuple(down_activations)
 
-    def decode(self, x, down_activations, return_decoder_features=False, decoder_additions=None):
+    def decode(self, x, down_activations, return_decoder_features=False, decoder_additions=None,
+               stage_fusion=None, stage_fusion_index=0, stage_fusion_input=None):
         if decoder_additions is not None and len(decoder_additions) != len(self.up_path):
             raise ValueError('decoder_additions must match the number of decoder stages')
 
@@ -147,6 +148,18 @@ class UNet(nn.Module):
                                 i, tuple(addition.shape), tuple(x.shape)))
                     x = x + addition       # not in-place
 
+            # Optional two-input fusion at one decoder stage.  It runs after
+            # any cross-stage addition, so it consumes the post-A1 feature.
+            if stage_fusion is not None and i == stage_fusion_index:
+                if stage_fusion_input is None:
+                    raise ValueError(
+                        'stage_fusion at decoder stage {} requires stage_fusion_input'.format(i))
+                if stage_fusion_input.shape[-2:] != x.shape[-2:]:
+                    raise RuntimeError(
+                        'stage fusion spatial mismatch at decoder stage {}: {} vs {}'.format(
+                            i, tuple(stage_fusion_input.shape[-2:]), tuple(x.shape[-2:])))
+                x = stage_fusion(x, stage_fusion_input)
+
             decoder_features.append(x)
 
         logits = self.final(x)
@@ -155,13 +168,17 @@ class UNet(nn.Module):
         return logits
 
     def forward(self, x, return_decoder_features=False, decoder_additions=None,
-                bottleneck_adapter=None):
+                bottleneck_adapter=None, stage_fusion=None, stage_fusion_index=0,
+                stage_fusion_input=None):
         x, skips = self.encode(x, bottleneck_adapter=bottleneck_adapter)
         return self.decode(
             x,
             skips,
             return_decoder_features=return_decoder_features,
             decoder_additions=decoder_additions,
+            stage_fusion=stage_fusion,
+            stage_fusion_index=stage_fusion_index,
+            stage_fusion_input=stage_fusion_input,
         )
 
 
