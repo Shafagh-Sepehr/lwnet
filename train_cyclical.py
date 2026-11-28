@@ -20,7 +20,7 @@ from utils.reproducibility import set_seeds
 from utils.checkpoint_selection import parse_metric_policy, compare_checkpoint
 from utils.structural_saliency import StructuralSaliencyTarget
 
-from segmentation_losses import build_segmentation_loss
+from segmentation_losses import build_segmentation_loss, validate_cldice_options
 
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
@@ -97,6 +97,14 @@ parser.add_argument('--loss_dice_weight', type=float, default=0.0, help='weight 
 parser.add_argument('--loss_cldice_weight', type=float, default=0.0, help='weight of the foreground soft-clDice topology term')
 parser.add_argument('--loss_boundary_weight', type=float, default=0.0, help='weight of the signed-distance boundary term (distances in pixels: resolution/scale dependent, pilot at 0.01)')
 parser.add_argument('--loss_cldice_iters', type=int, default=10, help='soft-skeleton erosion iterations for the clDice term')
+parser.add_argument('--loss_cldice_mode', type=str, default='fixed', choices=['fixed', 'adaptive'],
+                    help="clDice weight mode: 'fixed' (default, historical behavior) or 'adaptive' "
+                         '(third-party-inspired reconstruction: detached topology-similarity EMA feedback; '
+                         "DECL's exact rule not in hand; requires --loss_cldice_weight > 0)")
+parser.add_argument('--loss_cldice_kappa', type=float, default=1.0,
+                    help='adaptive clDice modulation strength (finite, >= 0): '
+                         'w_eff = clamp(w_cldice * (1 + kappa * (1 - S_ema)), 0, 2 * w_cldice); '
+                         'kappa=0 reproduces fixed values')
 # Learning-rate schedule selection. Defaults preserve the original CosineAnnealingLR behavior.
 parser.add_argument('--scheduler', type=str, default='cosine', choices=['cosine', 'damped_cosine'],
                     help="learning-rate schedule: 'cosine' (original CosineAnnealingLR behavior, default) "
@@ -277,6 +285,10 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
     #     model.eval()
 
     model.train() if train else model.eval()
+    # Keep the criterion in the same mode (ticket 33): the adaptive clDice
+    # weight advances its EMA only in training mode, so validation forwards
+    # must not contaminate it. Fixed-weight behavior is unaffected.
+    criterion.train() if train else criterion.eval()
 
     if assess: logits_all, labels_all = [], []
     n_elems, running_loss, tr_lr = 0, 0, 0
@@ -565,6 +577,15 @@ if __name__ == '__main__':
         if args.freesdg_mixup_size == 0 or args.freesdg_mixup_size < -1:
             sys.exit('--freesdg_mixup_size must be -1 (random) or > 0 (fixed square); 0 is not a valid mode')
 
+    # clDice weighting mode (ticket 33): fail before any experiment directory,
+    # data loader, or model work. Old configs have no mode key and resolve to
+    # the fixed historical behavior in build_segmentation_loss().
+    try:
+        args.loss_cldice_mode, args.loss_cldice_kappa = validate_cldice_options(
+            args.loss_cldice_mode, args.loss_cldice_kappa, args.loss_cldice_weight)
+    except ValueError as e:
+        parser.error(str(e))
+
     # Cross-stage bridge validation/canonicalization (A1): canonical values are
     # what get serialized into config.cfg and passed to get_arch().
     try:
@@ -772,6 +793,12 @@ if __name__ == '__main__':
     print('* Instantiating loss function', str(criterion))
     if hasattr(criterion, 'formula'):
         print('* Loss formula:', criterion.formula)
+    if getattr(criterion, 'cldice_mode', 'fixed') == 'adaptive':
+        print('* Adaptive clDice weight (third-party-inspired; DECL exact rule not in hand): '
+              'w_eff = clamp({:g} * (1 + {:g} * (1 - S_ema)), 0, {:g}), '
+              'S_ema = 0.9*S_ema + 0.1*(1 - clDice_batch)'.format(
+                  criterion.weights['cldice'], criterion.cldice_kappa,
+                  2.0 * criterion.weights['cldice']))
 
 
     print("* Creating Dataloaders, batch size = {}, workers = {}".format(bs, args.num_workers))
