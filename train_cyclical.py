@@ -209,8 +209,13 @@ def is_damped(scheduler):
 def resolve_optimizer_budget(loader_len, grad_acc_steps, cycle_lens, dc_period):
     """Resolve optimizer-update budget shared by the query and training paths.
 
-    updates_per_epoch matches the loop condition `i_batch % (grad_acc_steps+1) == 0`;
-    period 0 selects the automatic 2 x cycle_lens[0] x updates_per_epoch oscillation.
+    Under the corrected accumulation semantics (ticket 53 fix 1) one epoch
+    performs one optimizer update per complete group of (grad_acc_steps + 1)
+    microbatches plus one flush update when the epoch ends mid-group, i.e.
+    ``updates_per_epoch = ceil(loader_len / (grad_acc_steps + 1))``. The LR
+    schedule advances once per such real optimizer update.
+    Period 0 selects the automatic 2 x cycle_lens[0] x updates_per_epoch
+    oscillation.
     """
     updates_per_epoch = math.ceil(loader_len / (grad_acc_steps + 1))
     total_updates = updates_per_epoch * sum(cycle_lens)
@@ -269,6 +274,14 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
     # Detached component sums kept as device tensors; they are transferred to
     # Python floats once per epoch (no per-batch GPU synchronization).
     comp_running = {}
+    # Ticket 53 fix 1: microbatches accumulate in complete groups of
+    # (grad_acc_steps + 1); exactly one optimizer (and scheduler) step per
+    # complete group. Each microbatch is scaled by 1/group, so a partial
+    # group flushed at epoch end contributes exactly its fraction
+    # (m/group) of a full group's loss and no gradients survive the epoch
+    # boundary. grad_acc_steps=0 keeps the historical step-every-batch path.
+    group_size = grad_acc_steps + 1
+    pending = 0
 
     for i_batch, batch in enumerate(loader):
         inputs = batch[0]
@@ -346,17 +359,15 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
         #     scheduler.step()
 
         if train:  # only in training mode
-            (loss / (grad_acc_steps + 1)).backward() # for grad_acc_steps=0, this is just loss
+            (loss / group_size).backward() # for grad_acc_steps=0, this is just loss
             tr_lr = get_lr(optimizer)
-            if i_batch % (grad_acc_steps+1) == 0:  # for grad_acc_steps=0, this is always True
+            pending += 1
+            if pending == group_size:  # for grad_acc_steps=0, this is every batch
                 optimizer.step()
-                if is_damped(scheduler):
-                    scheduler.step()  # exactly one scheduler step per optimizer update
-                else:
-                    # original behavior, preserved for the default scheduler
-                    for _ in range(grad_acc_steps+1):
-                        scheduler.step() # for grad_acc_steps=0, this means once
+                # exactly one scheduler step per real optimizer update
+                scheduler.step()
                 optimizer.zero_grad()
+                pending = 0
         if assess:
             logits_all.extend(logits.detach())
             labels_all.extend(labels.detach())
@@ -368,6 +379,15 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
         if components is not None:
             for k, v in components.items():
                 comp_running[k] = comp_running.get(k, 0.0) + v * inputs.size(0)
+
+    if train and pending:
+        # Epoch ended mid-group: flush the partial group (its gradients are
+        # already scaled by 1/group_size, i.e. by exactly its fraction of a
+        # full group) so no gradients survive the epoch boundary.
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+        pending = 0
 
     comp_means = None
     if comp_running:
@@ -444,6 +464,20 @@ def train_model(model, optimizer, criterion, train_loader, val_loader, scheduler
         try:
             with torch.no_grad():
                 vl_logits, vl_labels, vl_loss, _, vl_comps = run_one_epoch(val_loader, model, criterion, assess=True)
+                # Ticket 53 fix 6 (documentation only; decision D033): the
+                # validation metrics used for checkpoint selection are the
+                # unmasked ones computed here (evaluate() on the raw resized
+                # validation logits/labels, Dice at 0.5), while final scoring
+                # uses the masked protocol (FOV-masked restored PNGs at the
+                # source-calibrated threshold).
+                # This asymmetry is intended and frozen
+                # for comparability with all recorded runs: switching
+                # selection to masked validation would change which epochs
+                # are saved and silently alter the selection protocol
+                # relative to every historical run.
+                # A masked-validation variant may only enter
+                # as a separately labeled protocol experiment
+                # (never as a silent default change).
                 vl_auc, vl_dice = evaluate(vl_logits, vl_labels, model.n_classes)
                 del vl_logits, vl_labels
         finally:
@@ -862,8 +896,13 @@ if __name__ == '__main__':
                                            lr_max=max_lr, lr_min=min_lr,
                                            inflate_max_lr=args.dc_inflate_max_lr)
     else:
-        # original scheduler, behavior preserved exactly (eta_min=0 regardless of --min_lr)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cycle_lens[0] * len(train_loader), eta_min=0)
+        # Default scheduler: eta_min=0 regardless of --min_lr (original
+        # behavior). T_max counts scheduler steps, and the LR schedule now
+        # advances once per real optimizer update (ticket 53 fix 1), so one
+        # oscillation spans cycle_lens[0] epochs via updates_per_epoch. For
+        # grad_acc_steps=0 this equals the historical cycle_lens[0] *
+        # len(train_loader) exactly.
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cycle_lens[0] * updates_per_epoch, eta_min=0)
     setattr(optimizer, 'max_lr', max_lr)  # store it inside the optimizer for accessing to it later
     setattr(scheduler, 'cycle_lens', cycle_lens)
     setattr(scheduler, 'kind', args.scheduler)

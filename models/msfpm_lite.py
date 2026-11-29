@@ -32,7 +32,7 @@ Audited source semantics (MSFPM)
   the collapsed magnitudes in ``ReLU(BN(.))``; the project's audited
   implementation collapses magnitudes only, and this block follows that
   implementation so the two adapters remain directly comparable.
-* ``plain`` is the parameter-matched ordinary-convolution control: the four
+* ``plain`` is the ordinary-convolution control: the four
   dilated branches and the reduce/out path are unchanged, the Fourier
   transform and magnitude collapse are removed, and an identical-parameter
   spatial gate is applied:
@@ -40,9 +40,10 @@ Audited source semantics (MSFPM)
       g_k = sigmoid( Conv1x1_{d->r}(t_k) -> BN -> ReLU -> Conv1x1_{r->d} )
       b_k = t_k + g_k * t_k
 
-  ``fft`` and ``plain`` therefore have exactly the same parameter count; any
-  difference isolates the FFT/magnitude branch from an equal-budget ordinary
-  gated convolution.
+  ``fft`` and ``plain`` therefore have exactly the same parameter count
+  (21,105 at d = 32) and the gate MLPs see BatchNorm inputs of identical
+  shape, so the contrast isolates the FFT/magnitude readout from an
+  equal-budget ordinary gated convolution.
 * ``cat([x, b_1, b_2, b_3, b_4]) -> Conv1x1(5d -> d) -> Conv3x3(d -> d)``,
   then the zero-initialized scalar residual ``out = x + gamma * y``.  ``gamma``
   starts at exactly zero, so the module is the identity at initialization.

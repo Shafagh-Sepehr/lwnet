@@ -33,8 +33,15 @@ Documented corrections (deviations from the audited source)
 Variants (one serialized key ``spectral_gate``)
 -----------------------------------------------
 * ``fft``: ``y = abs(ifft2(sigmoid(W(Re(fft2(x)))) * fft2(x)))``.
-* ``gap``: parameter-matched control; ``gate = sigmoid(W(GAP(x)))`` squashed
-  to a channel gate, ``y = x * gate`` (no Fourier transform).
+* ``gap``: gate-MLP-matched residual control (identical gate MLP and gamma
+  wrapper, so the parameter count equals ``fft``/``phase``); ``gate =
+  sigmoid(W(GAP(x)))`` squashed to a channel gate, ``y = x * gate`` (no
+  Fourier transform).  It isolates the Fourier readout -- the ``Re(fft2)``
+  gate input, the complex spectral multiplication and the ``abs`` collapse --
+  while holding gate capacity constant.  Confound to disclose: the gate
+  MLP's BatchNorm sees ``(B, r, 1, 1)`` for ``gap`` versus ``(B, r, H, W)``
+  for ``fft``/``phase``, so the normalization statistics differ between the
+  variants.
 * ``phase``: identical to ``fft`` except ``y = Re(ifft2(...))`` instead of
   ``abs`` (the phase-collapse ablation).
 
