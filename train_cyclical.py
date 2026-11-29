@@ -12,7 +12,7 @@ from models.get_model import (
     validate_structural_saliency, validate_u2_arch, validate_cross_gate_fusion,
     validate_sarf_fusion, validate_proto_gate, validate_dwt_fusion,
     validate_spectral_gate, validate_msfpm_lite, validate_dsea_fusion,
-    format_param_budget,
+    validate_param_budget, format_param_budget,
 )
 
 from utils.get_loaders import get_train_val_loaders
@@ -22,7 +22,7 @@ from utils.reproducibility import set_seeds
 from utils.checkpoint_selection import parse_metric_policy, compare_checkpoint
 from utils.structural_saliency import StructuralSaliencyTarget
 
-from segmentation_losses import build_segmentation_loss
+from segmentation_losses import build_segmentation_loss, validate_cldice_options
 
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
@@ -99,6 +99,14 @@ parser.add_argument('--loss_dice_weight', type=float, default=0.0, help='weight 
 parser.add_argument('--loss_cldice_weight', type=float, default=0.0, help='weight of the foreground soft-clDice topology term')
 parser.add_argument('--loss_boundary_weight', type=float, default=0.0, help='weight of the signed-distance boundary term (distances in pixels: resolution/scale dependent, pilot at 0.01)')
 parser.add_argument('--loss_cldice_iters', type=int, default=10, help='soft-skeleton erosion iterations for the clDice term')
+parser.add_argument('--loss_cldice_mode', type=str, default='fixed', choices=['fixed', 'adaptive'],
+                    help="clDice weight mode: 'fixed' (default, historical behavior) or 'adaptive' "
+                         '(third-party-inspired reconstruction: detached topology-similarity EMA feedback; '
+                         "DECL's exact rule not in hand; requires --loss_cldice_weight > 0)")
+parser.add_argument('--loss_cldice_kappa', type=float, default=1.0,
+                    help='adaptive clDice modulation strength (finite, >= 0): '
+                         'w_eff = clamp(w_cldice * (1 + kappa * (1 - S_ema)), 0, 2 * w_cldice); '
+                         'kappa=0 reproduces fixed values')
 # Learning-rate schedule selection. Defaults preserve the original CosineAnnealingLR behavior.
 parser.add_argument('--scheduler', type=str, default='cosine', choices=['cosine', 'damped_cosine'],
                     help="learning-rate schedule: 'cosine' (original CosineAnnealingLR behavior, default) "
@@ -239,8 +247,13 @@ def is_damped(scheduler):
 def resolve_optimizer_budget(loader_len, grad_acc_steps, cycle_lens, dc_period):
     """Resolve optimizer-update budget shared by the query and training paths.
 
-    updates_per_epoch matches the loop condition `i_batch % (grad_acc_steps+1) == 0`;
-    period 0 selects the automatic 2 x cycle_lens[0] x updates_per_epoch oscillation.
+    Under the corrected accumulation semantics (ticket 53 fix 1) one epoch
+    performs one optimizer update per complete group of (grad_acc_steps + 1)
+    microbatches plus one flush update when the epoch ends mid-group, i.e.
+    ``updates_per_epoch = ceil(loader_len / (grad_acc_steps + 1))``. The LR
+    schedule advances once per such real optimizer update.
+    Period 0 selects the automatic 2 x cycle_lens[0] x updates_per_epoch
+    oscillation.
     """
     updates_per_epoch = math.ceil(loader_len / (grad_acc_steps + 1))
     total_updates = updates_per_epoch * sum(cycle_lens)
@@ -293,12 +306,24 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
     #     model.eval()
 
     model.train() if train else model.eval()
+    # Keep the criterion in the same mode (ticket 33): the adaptive clDice
+    # weight advances its EMA only in training mode, so validation forwards
+    # must not contaminate it. Fixed-weight behavior is unaffected.
+    criterion.train() if train else criterion.eval()
 
     if assess: logits_all, labels_all = [], []
     n_elems, running_loss, tr_lr = 0, 0, 0
     # Detached component sums kept as device tensors; they are transferred to
     # Python floats once per epoch (no per-batch GPU synchronization).
     comp_running = {}
+    # Ticket 53 fix 1: microbatches accumulate in complete groups of
+    # (grad_acc_steps + 1); exactly one optimizer (and scheduler) step per
+    # complete group. Each microbatch is scaled by 1/group, so a partial
+    # group flushed at epoch end contributes exactly its fraction
+    # (m/group) of a full group's loss and no gradients survive the epoch
+    # boundary. grad_acc_steps=0 keeps the historical step-every-batch path.
+    group_size = grad_acc_steps + 1
+    pending = 0
 
     for i_batch, batch in enumerate(loader):
         inputs = batch[0]
@@ -376,17 +401,15 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
         #     scheduler.step()
 
         if train:  # only in training mode
-            (loss / (grad_acc_steps + 1)).backward() # for grad_acc_steps=0, this is just loss
+            (loss / group_size).backward() # for grad_acc_steps=0, this is just loss
             tr_lr = get_lr(optimizer)
-            if i_batch % (grad_acc_steps+1) == 0:  # for grad_acc_steps=0, this is always True
+            pending += 1
+            if pending == group_size:  # for grad_acc_steps=0, this is every batch
                 optimizer.step()
-                if is_damped(scheduler):
-                    scheduler.step()  # exactly one scheduler step per optimizer update
-                else:
-                    # original behavior, preserved for the default scheduler
-                    for _ in range(grad_acc_steps+1):
-                        scheduler.step() # for grad_acc_steps=0, this means once
+                # exactly one scheduler step per real optimizer update
+                scheduler.step()
                 optimizer.zero_grad()
+                pending = 0
         if assess:
             logits_all.extend(logits.detach())
             labels_all.extend(labels.detach())
@@ -398,6 +421,15 @@ def run_one_epoch(loader, model, criterion, optimizer=None, scheduler=None,
         if components is not None:
             for k, v in components.items():
                 comp_running[k] = comp_running.get(k, 0.0) + v * inputs.size(0)
+
+    if train and pending:
+        # Epoch ended mid-group: flush the partial group (its gradients are
+        # already scaled by 1/group_size, i.e. by exactly its fraction of a
+        # full group) so no gradients survive the epoch boundary.
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+        pending = 0
 
     comp_means = None
     if comp_running:
@@ -441,6 +473,17 @@ def train_one_cycle(train_loader, model, criterion, optimizer=None, scheduler=No
 def train_model(model, optimizer, criterion, train_loader, val_loader, scheduler, grad_acc_steps, metric, exp_path,
                 epoch_checkpointing_from=0, metric_tolerances=None, do_not_save=False,
                 structural_target_builder=None, structural_saliency_weight=0.0):
+
+    # Validation-checkpoint selection policy (frozen; decision D033):
+    # checkpoint selection below uses unmasked validation metrics
+    # (evaluate(vl_logits, vl_labels, ...) on resized tensors at threshold
+    # 0.5, no TTA), while final scoring uses the masked protocol (FOV-masked,
+    # restored outputs, source-calibrated threshold). This asymmetry is
+    # INTENDED and frozen for comparability with all recorded runs: switching
+    # validation scoring to the masked protocol would change which epochs are
+    # selected and silently alter the selection protocol relative to every
+    # recorded run. A masked-validation variant may only enter as a
+    # separately labeled protocol experiment.
 
     n_cycles = len(scheduler.cycle_lens)
     policy = parse_metric_policy(metric, metric_tolerances)
@@ -580,6 +623,15 @@ if __name__ == '__main__':
             sys.exit('--freesdg_raw_prob must be within [0, 1]')
         if args.freesdg_mixup_size == 0 or args.freesdg_mixup_size < -1:
             sys.exit('--freesdg_mixup_size must be -1 (random) or > 0 (fixed square); 0 is not a valid mode')
+
+    # clDice weighting mode (ticket 33): fail before any experiment directory,
+    # data loader, or model work. Old configs have no mode key and resolve to
+    # the fixed historical behavior in build_segmentation_loss().
+    try:
+        args.loss_cldice_mode, args.loss_cldice_kappa = validate_cldice_options(
+            args.loss_cldice_mode, args.loss_cldice_kappa, args.loss_cldice_weight)
+    except ValueError as e:
+        parser.error(str(e))
 
     # Cross-stage bridge validation/canonicalization (A1): canonical values are
     # what get serialized into config.cfg and passed to get_arch().
@@ -783,6 +835,12 @@ if __name__ == '__main__':
     print('* Instantiating loss function', str(criterion))
     if hasattr(criterion, 'formula'):
         print('* Loss formula:', criterion.formula)
+    if getattr(criterion, 'cldice_mode', 'fixed') == 'adaptive':
+        print('* Adaptive clDice weight (third-party-inspired; DECL exact rule not in hand): '
+              'w_eff = clamp({:g} * (1 + {:g} * (1 - S_ema)), 0, {:g}), '
+              'S_ema = 0.9*S_ema + 0.1*(1 - clDice_batch)'.format(
+                  criterion.weights['cldice'], criterion.cldice_kappa,
+                  2.0 * criterion.weights['cldice']))
 
 
     print("* Creating Dataloaders, batch size = {}, workers = {}".format(bs, args.num_workers))
@@ -833,8 +891,17 @@ if __name__ == '__main__':
     print('  dsea_fusion={}'.format(args.dsea_fusion))
     print('  trainable_params={}'.format(
         sum(p.numel() for p in model.parameters() if p.requires_grad)))
-    if model_name in ('wnet', 'big_wnet'):
-        print('  ' + format_param_budget(model.parameter_budget()))
+    # D024 budget enforcement for every admitted config family (ticket 53
+    # fix 5c): the research runner validates the actual trainable count for
+    # every model it trains and fails on an over-cap admitted config. The
+    # legacy excluded scopes (big_wnet, FR-U2) stay constructible so old
+    # configs and checkpoints keep loading; their report says so explicitly.
+    try:
+        budget_report = validate_param_budget(model)
+    except ValueError as e:
+        sys.exit(str(e))
+    if budget_report is not None:
+        print('  ' + format_param_budget(budget_report))
     optimizer = torch.optim.Adam(model.parameters(), lr=max_lr)
 
     # Structural-saliency target builder is constructed once, on the
@@ -900,8 +967,13 @@ if __name__ == '__main__':
                                            lr_max=max_lr, lr_min=min_lr,
                                            inflate_max_lr=args.dc_inflate_max_lr)
     else:
-        # original scheduler, behavior preserved exactly (eta_min=0 regardless of --min_lr)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cycle_lens[0] * len(train_loader), eta_min=0)
+        # Default scheduler: eta_min=0 regardless of --min_lr (original
+        # behavior). T_max counts scheduler steps, and the LR schedule now
+        # advances once per real optimizer update (ticket 53 fix 1), so one
+        # oscillation spans cycle_lens[0] epochs via updates_per_epoch. For
+        # grad_acc_steps=0 this equals the historical cycle_lens[0] *
+        # len(train_loader) exactly.
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cycle_lens[0] * updates_per_epoch, eta_min=0)
     setattr(optimizer, 'max_lr', max_lr)  # store it inside the optimizer for accessing to it later
     setattr(scheduler, 'cycle_lens', cycle_lens)
     setattr(scheduler, 'kind', args.scheduler)

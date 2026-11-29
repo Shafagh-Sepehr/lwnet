@@ -428,7 +428,15 @@ def _row(
         "dataset": dataset,
         "thr_knob": threshold_knob,
         "thr_value": threshold_value,
+        # Exact serialization (ticket 53 fix 4); the decimal float columns may
+        # lose a ULP through CSV readers, the hex columns never do.
+        "thr_value_hex": (
+            ec.threshold_to_hex(threshold_value)
+            if threshold_value is not None
+            else None
+        ),
         "source_thr": source_threshold,
+        "source_thr_hex": ec.threshold_to_hex(source_threshold),
         "fov": fov,
         "agg": aggregation,
         "pp": pp,
@@ -847,13 +855,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     run_frame = pd.DataFrame(run_rows)
     run_csv = osp.join(out_dir, "protocol_slack_{}.csv".format(args.run))
-    run_frame.to_csv(run_csv, index=False)
+    # NIT-1: explicit exact float writing on threshold-bearing CSVs; the
+    # canonical threshold identity is the *_hex columns.
+    run_frame.to_csv(run_csv, index=False, float_format=ec.exact_float_format)
     print("\nwrote {}".format(run_csv))
 
     if args.ref_run is not None and ref_rows:
         ref_frame = pd.DataFrame(ref_rows)
         ref_csv = osp.join(out_dir, "protocol_slack_{}.csv".format(args.ref_run))
-        ref_frame.to_csv(ref_csv, index=False)
+        ref_frame.to_csv(ref_csv, index=False, float_format=ec.exact_float_format)
         print("wrote {}".format(ref_csv))
 
         budget = slack_budget(run_rows, ref_rows, args.run, args.ref_run)
@@ -861,7 +871,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_dir,
             "slack_budget_{}_vs_{}.csv".format(args.run, args.ref_run),
         )
-        budget.to_csv(budget_csv, index=False)
+        budget.to_csv(budget_csv, index=False, float_format=ec.exact_float_format)
         print("wrote {}".format(budget_csv))
         print_budget(budget)
     elif args.ref_run is not None:

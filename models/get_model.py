@@ -205,10 +205,17 @@ def validate_dwt_fusion(dwt_fusion, model_name, u2_arch):
 
 def validate_param_budget(model, max_total=MAX_TOTAL_PARAMS,
                           reference_params=REFERENCE_COMPOUND_PARAMS):
-    """Enforce D024 on standard W-Net; report excluded architectures as such.
+    """Enforce D024 on every admitted config family; report legacy scopes.
 
     The cap uses the actual trainable model parameters, not the compound
-    reference plus module deltas. Returns the report for every W-Net variant.
+    reference plus module deltas.  Admitted families (the standard W-Net
+    scope, i.e. plain/compound references and every opt-in mechanism family)
+    are rejected above ``max_total``.  The legacy excluded scopes
+    (``excluded:big_wnet``, ``excluded:FR-U2``) remain constructible so old
+    configs and checkpoints keep loading; their report says so explicitly and
+    they are never admitted to the <= 150,000 research program.  Called at
+    the end of ``wnet.__init__`` so factory AND direct construction are both
+    enforced.  Returns the report for every W-Net variant.
     """
     if not hasattr(model, 'parameter_budget'):
         return None
@@ -704,6 +711,11 @@ class wnet(torch.nn.Module):
             finally:
                 torch.set_rng_state(rng_state)
 
+        # Ticket 53 fix 5c: the D024 budget is enforced at direct construction
+        # as well as in the factory, for every admitted config family (the
+        # standard W-Net scope).  This call adds no RNG draws.
+        validate_param_budget(self)
+
     def _u1_input(self, x):
         """Adapt odd FR inputs without changing the existing U1 module.
 
@@ -936,7 +948,9 @@ def get_arch(model_name, in_c=3, n_classes=1,
 
     else: sys.exit('not a valid model_name, check models.get_model.py')
 
-    if model_name == 'wnet':
+    # Explicit factory-level budget validation for every W-Net family
+    # (constructor validation covers direct construction as well).
+    if model_name in ('wnet', 'big_wnet'):
         validate_param_budget(model)
 
     return model

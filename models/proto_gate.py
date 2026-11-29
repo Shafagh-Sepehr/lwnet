@@ -18,8 +18,21 @@ Variants:
         the unclamped raw scale so the branch cannot freeze at identity.
         Amplification-only control-grade proxy for the closest honest
         MPCR-literal behavior. It is not a faithful MPCR implementation.
-    plain: out = f + Conv1x1(f), no gate. Parameter-matched plain-capacity
-        control (same 1x1 parameter count as corrected), zero-initialized.
+        Precise contrast (ticket 53 fix 7): ``se`` has one extra scalar
+        (gate_scale) versus ``corrected`` and can only amplify (g in [1, 2)),
+        so the corrected-vs-se contrast isolates the availability of
+        suppression (g < 1) plus the 2*sigmoid map; note gate_scale starts
+        at 0 with a straight-through clamp, so the prototype sees zero
+        Step-1 gradient while raw scale sits at 0.
+    plain: out = f + Conv1x1(f), no gate. Zero-initialized control with the
+        same 1x1 parameter count as ``corrected`` (one channels->channels
+        conv1x1 either way, counted from these constructors).  Precise
+        contrast (ticket 53 fix 7): this control changes more than gating --
+        the operation becomes ADDITIVE rather than the multiplicative channel
+        gate and the receptive field shrinks from the global GAP descriptor
+        to a per-pixel local 1x1, with no sigmoid.  The corrected-vs-plain
+        contrast therefore bundles gating with receptive field and
+        multiplicative-vs-additive structure; it does not isolate gating.
 """
 
 import torch

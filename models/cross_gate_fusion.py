@@ -10,8 +10,13 @@ feature-off-equivalent at initialization.
 Labels:
     corrected: C3-corrected (CFF prose form),
         Cat(A * g_B, B * g_A) with g_X = sigmoid(DWConv3x3(X)).
-    plain: matched-budget control, project(Cat(A, B)) with an ordinary 3x3
-        convolution and no gates.
+    plain: control that isolates cross-gating only.  It drops exactly the
+        two depthwise 3x3 sigmoid gate convolutions and keeps the same 3x3
+        output projection on the raw concatenation -- 320 parameters lighter
+        than ``corrected`` at channels=16 (plain 4,625 vs corrected 4,945,
+        counted from these constructors).  It is NOT parameter matched and
+        has no gating-path receptive field, so a corrected-vs-plain delta
+        speaks to the sigmoid cross gates only, not to capacity.
     literal: CFF-literal (FDPR Eqs. 13-15 as printed), a degenerate
         comparator only. The printed product W_low * W_high appears twice
         because element-wise multiplication commutes, so the fused tensor is
@@ -19,8 +24,7 @@ Labels:
 
 The 3x3 output projection is shared by all three variants: it is the seam
 adaptation from the published 2C-wide fusion tensor back to the 16-channel
-U2 decoder feature, and it keeps the plain control capacity-matched. It is
-not part of FDPR's published Eq. 15 fusion.
+U2 decoder feature. It is not part of FDPR's published Eq. 15 fusion.
 """
 
 import torch
@@ -50,7 +54,12 @@ class CrossGatedFusion(nn.Module):
 
 
 class PlainConcatFusion(nn.Module):
-    """Matched-budget plain control: concat plus one ordinary 3x3 conv."""
+    """Plain control isolating cross-gating only: concat plus one 3x3 conv.
+
+    Exactly the ``CrossGatedFusion`` output projection on the raw
+    concatenation; the two depthwise sigmoid gate convs (320 parameters at
+    channels=16) are the only thing removed.
+    """
 
     def __init__(self, channels=16):
         super(PlainConcatFusion, self).__init__()

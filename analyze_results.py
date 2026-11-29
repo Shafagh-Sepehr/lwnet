@@ -11,6 +11,11 @@ from sklearn.metrics import matthews_corrcoef
 from utils.evaluation import dice_score
 from utils.model_saving_loading import str2bool
 
+# Shared exact float cell writer (ticket 53 fix 4 / NIT-1) lives with the
+# threshold serialization helpers in tools/eval_common.py.
+sys.path.insert(0, osp.join(osp.dirname(osp.abspath(__file__)), 'tools'))
+from eval_common import exact_float_format  # noqa: E402
+
 # future-self: dice and f1 are the same thing, but if you use f1_score from sklearn it will be much slower, the reason
 # being that dice here expects bools and it won't work in multi-class scenarios. Same goes for accuracy_score.
 # (see https://brenocon.com/blog/2012/04/f-scores-dice-and-jaccard-set-similarity/)
@@ -82,6 +87,23 @@ def cutoff_accuracy(preds, gts):
     accuracies = np.array(accuracy_scores)
     optimal_threshold = thresholds[accuracies.argmax()]
     return optimal_threshold
+
+def write_training_performance_csv(perf_df, perf_csv_path):
+    """Write the evaluator's own report with exact float serialization.
+
+    Ticket 53 fix 4 (alignment pass): the canonical threshold representation
+    is ``float.hex()`` in the ``opt_t_hex`` companion column (added here when
+    the frame does not already carry it), reconstructed only through
+    ``tools.eval_common.threshold_from_hex`` (via ``read_source_threshold``).
+    The decimal ``opt_t`` column is kept alongside and written with the exact
+    ``repr()`` float format, so no threshold cell is ever pandas-default
+    formatted (NIT-1).  Old readers ignore the extra column.
+    """
+    if 'opt_t' in perf_df.columns and 'opt_t_hex' not in perf_df.columns:
+        perf_df = perf_df.assign(
+            opt_t_hex=perf_df['opt_t'].map(lambda v: float(v).hex()))
+    perf_df.to_csv(perf_csv_path, index=False, float_format=exact_float_format)
+
 
 def compute_performance(preds, gts, save_path=None, opt_threshold=None, cut_off='dice', mode='train'):
 
@@ -173,14 +195,22 @@ if __name__ == '__main__':
     global_auc_tr, acc_tr, dice_tr, mcc_tr, spec_tr, sens_tr, opt_thresh_tr =\
         compute_performance(preds, gts, save_path=save_path, opt_threshold=None, cut_off=cut_off, mode='train')
 
+    # opt_t_hex: canonical exact threshold serialization (ticket 53 fix 4).
+    # The decimal opt_t column alone does not survive CSV round-trips through
+    # pandas' default parser (measured: 0.42745098039215684 ->
+    # 0.4274509803921568, flipping strict-> decisions at uint8 bin
+    # boundaries); the canonical representation is float.hex(), reconstructed
+    # in exactly one evaluator path (tools/eval_common.threshold_from_hex).
+    # Old readers ignore the extra column.
     perf_df_train = pd.DataFrame({'auc': global_auc_tr,
                                 'acc': acc_tr,
                                 'dice/F1': dice_tr,
                                 'MCC': mcc_tr,
                                 'spec': spec_tr,
                                 'sens': sens_tr,
-                                'opt_t': opt_thresh_tr}, index=[0])
-    perf_df_train.to_csv(perf_csv_path, index=False)
+                                'opt_t': opt_thresh_tr,
+                                'opt_t_hex': float(opt_thresh_tr).hex()}, index=[0])
+    write_training_performance_csv(perf_df_train, perf_csv_path)
 
     print('* Analyzing performance in {} validation set'.format(train_dataset))
     perf_csv_path = osp.join(save_path, 'validation_performance.csv')

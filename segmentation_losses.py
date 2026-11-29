@@ -1,15 +1,17 @@
 """Independent, composable segmentation losses for LwNet vessel segmentation.
 
-Implements the fixed-weight objective
+Implements the fixed-weight objective (the default, historical behavior)
 
     total = w_bce * bce + w_dice * soft_dice + w_cldice * soft_cldice
             + w_boundary * boundary
 
-The module is deliberately self-contained: it knows nothing about FreeSDG,
-Raffe, HFC, augmentation modes, image representations, or the training
-script.  It receives binary segmentation logits, labels, and optional
-precomputed ground-truth signed-distance maps; nothing else.  Vanilla LwNet
-and every augmentation variant use exactly the same criterion.
+plus an opt-in adaptive clDice weight (``loss_cldice_mode='adaptive'``)
+described under "Adaptive clDice weight" below.  The module is deliberately
+self-contained: it knows nothing about FreeSDG, Raffe, HFC, augmentation
+modes, image representations, or the training script.  It receives binary
+segmentation logits, labels, and optional precomputed ground-truth
+signed-distance maps; nothing else.  Vanilla LwNet and every augmentation
+variant use exactly the same criterion.
 
 Conventions (inspection of this checkout)
 -----------------------------------------
@@ -53,6 +55,45 @@ References / attribution
 * The signed-distance boundary term follows the Kervadec-style
   probability-times-distance objective and the discrete distance-map
   convention of https://github.com/LIVIAETS/boundary-loss (utils.py).
+* The adaptive clDice weight (``loss_cldice_mode='adaptive'``) is a
+  THIRD-PARTY-inspired reconstruction of DECL / DECL-clDice (SPIE Medical
+  Imaging 2026, presentation 13925-56): DECL's exact feedback rule is not in
+  hand, so the rule stated below is this project's documented reconstruction,
+  not a reproduction of DECL and not an FSE-Mamba or FDPR-DBNet mechanism.
+
+Adaptive clDice weight (loss-only; no parameters)
+-------------------------------------------------
+The default ``fixed`` mode multiplies the clDice term by ``loss_cldice_weight``
+exactly as before.  ``adaptive`` mode replaces that multiplier per forward
+call with a detached topology-similarity feedback weight::
+
+    S_batch = clamp(1 - L_cldice_batch, 0, 1)          # detached; 0=poor, 1=good
+    S_ema   = 0.9 * S_ema + 0.1 * S_batch              # first call sets S_ema
+    w_eff   = clamp(w0 * (1 + kappa * (1 - S_ema)), 0, 2 * w0)
+
+where ``w0 = loss_cldice_weight`` and ``kappa = loss_cldice_kappa >= 0``.
+This running topology-error scaling was chosen over cycle annealing because
+it needs no epoch/cycle bookkeeping, behaves identically under any scheduler
+or cycle count, is bounded, and reacts to what the model currently predicts
+rather than to wall-clock training progress.  Poor topology (small ``S_ema``)
+raises the weight toward ``2 * w0``; good topology (``S_ema`` near 1) relaxes
+it toward ``w0``.  With ``kappa == 0`` the effective weight equals ``w0``
+exactly, so adaptive reproduces fixed-mode values.  All other terms are
+untouched: the total remains ``w_bce*bce + w_dice*dice + w_eff*cldice +
+w_boundary*boundary``, so adaptive composes with BCE/Dice/boundary exactly as
+the fixed term did.  The EMA is state on the criterion (a non-persistent buffer, hence no
+parameters and no checkpoint-format change); it updates only while the module
+is in training mode, so validation forwards do not contaminate it.  The rule
+is deterministic: it consumes no RNG and depends only on the batch clDice value
+and the module's own history.  Adaptive mode requires
+``loss_cldice_weight > 0``.  Reported ``components`` gain a
+``cldice_w_eff`` entry in adaptive mode only.
+
+Known interaction: ``wnet`` evaluates the criterion once per head, so a single
+training batch advances the EMA twice; the two heads then use slightly
+different effective weights.  The extra ``cldice_w_eff`` component is also
+summed across heads by ``train_cyclical.run_one_epoch``, so its logged value
+is a per-head sum rather than a single batch weight.
 """
 
 import math
@@ -85,7 +126,36 @@ LOSS_DEFAULTS = {
     'loss_cldice_weight': 0.0,
     'loss_boundary_weight': 0.0,
     'loss_cldice_iters': 10,
+    'loss_cldice_mode': 'fixed',
+    'loss_cldice_kappa': 1.0,
 }
+
+#: Supported clDice weighting modes (ticket 33).
+CLDICE_MODES = ('fixed', 'adaptive')
+
+#: Exponential-moving-average coefficient for the adaptive clDice weight.
+CLDICE_ADAPTIVE_EMA_ALPHA = 0.9
+
+
+def validate_cldice_options(cldice_mode, cldice_kappa, cldice_weight):
+    """Validate ticket-33 clDice weighting options and return resolved values.
+
+    ``fixed`` (the default) must remain the byte-identical historical path.
+    ``adaptive`` is this project's documented third-party-inspired
+    reconstruction and requires a positive clDice weight to modulate.
+    """
+    if cldice_mode not in CLDICE_MODES:
+        raise ValueError('loss_cldice_mode must be one of {}, got {!r}'
+                         .format(CLDICE_MODES, cldice_mode))
+    kappa = float(cldice_kappa)
+    if not math.isfinite(kappa) or kappa < 0:
+        raise ValueError('loss_cldice_kappa must be finite and nonnegative, got {!r}'
+                         .format(cldice_kappa))
+    if cldice_mode == 'adaptive' and float(cldice_weight) <= 0:
+        raise ValueError('loss_cldice_mode adaptive requires a positive '
+                         'loss_cldice_weight (got {!r}); there is no clDice term '
+                         'to reweight'.format(cldice_weight))
+    return cldice_mode, kappa
 
 
 def check_binary_labels(target, tol=_BINARY_TOL):
@@ -267,14 +337,21 @@ def boundary_loss(probs, distance_map):
 # ---------------------------------------------------------------------------
 
 class SegmentationLoss(nn.Module):
-    """Fixed-weight combination of the independent terms above.
+    """Combination of the independent terms above.
 
-    ``forward(logits, target, *, distance_map=None)`` returns
-    ``(total, components)``: a scalar differentiable total and a dict of
-    detached scalar components for the *enabled* terms (unweighted values;
-    ``self.weights`` holds the CLI weights so callers can report weighted
-    contributions).  A zero weight means the component is not evaluated,
-    including its target preparation.
+    By default this is the historical fixed-weight combination: ``forward``
+    returns ``(total, components)`` with a scalar differentiable total and a
+    dict of detached scalar components for the *enabled* terms (unweighted
+    values; ``self.weights`` holds the CLI weights so callers can report
+    weighted contributions).  A zero weight means the component is not
+    evaluated, including its target preparation.
+
+    ``cldice_mode='adaptive'`` opts into the documented feedback rule in the
+    module docstring: the clDice term is multiplied by ``cldice_w_eff`` (also
+    returned as an extra ``components`` entry) instead of the fixed weight.
+    Adaptive mode uses detached data only, adds no parameters, and requires a
+    positive clDice weight.  ``fixed`` stays byte-identical to the historical
+    outputs, including the disabled (weight-0) path.
 
     BCE-only configuration preserves the replaced ``BCEWithLogitsLoss()``
     operation and dtype behavior exactly (same op, plain mean, no casting),
@@ -282,7 +359,8 @@ class SegmentationLoss(nn.Module):
     """
 
     def __init__(self, bce_weight=1.0, dice_weight=0.0, cldice_weight=0.0,
-                 boundary_weight=0.0, cldice_iters=10, eps=EPS, debug=False):
+                 boundary_weight=0.0, cldice_iters=10, cldice_mode='fixed',
+                 cldice_kappa=1.0, eps=EPS, debug=False):
         super().__init__()
         weights = {'bce': float(bce_weight), 'dice': float(dice_weight),
                    'cldice': float(cldice_weight), 'boundary': float(boundary_weight)}
@@ -301,9 +379,17 @@ class SegmentationLoss(nn.Module):
         if weights['cldice'] > 0 and cldice_iters <= 0:
             raise ValueError('loss_cldice_iters must be a positive integer when clDice '
                              'is enabled, got {}'.format(cldice_iters))
+        cldice_mode, cldice_kappa = validate_cldice_options(
+            cldice_mode, cldice_kappa, weights['cldice'])
 
         self.weights = weights
         self.cldice_iters = cldice_iters
+        self.cldice_mode = cldice_mode
+        self.cldice_kappa = cldice_kappa
+        #: Non-persistent EMA state for adaptive mode: not a parameter and not
+        #: part of state_dict, so checkpoint format and strict loading are
+        #: unchanged.  ``None`` until the first adaptive forward.
+        self.register_buffer('_cldice_similarity_ema', None, persistent=False)
         self.eps = eps
         #: optional nonfinite-input rejection for tests/debug validation
         self.debug = debug
@@ -312,10 +398,14 @@ class SegmentationLoss(nn.Module):
         self._need_probs = any(weights[w] > 0 for w in ('dice', 'cldice', 'boundary'))
 
     def extra_repr(self):
-        return ('bce={}, dice={}, cldice={}, boundary={}, iters={}, eps={}'
+        text = ('bce={}, dice={}, cldice={}, boundary={}, iters={}, eps={}'
                 .format(self.weights['bce'], self.weights['dice'],
                         self.weights['cldice'], self.weights['boundary'],
                         self.cldice_iters, self.eps))
+        if self.cldice_mode == 'adaptive':
+            text += ', cldice_mode=adaptive, kappa={:g}, ema_alpha={:g}'.format(
+                self.cldice_kappa, CLDICE_ADAPTIVE_EMA_ALPHA)
+        return text
 
     @property
     def formula(self):
@@ -325,10 +415,42 @@ class SegmentationLoss(nn.Module):
         if self.weights['dice'] > 0:
             parts.append('{:g}*dice'.format(self.weights['dice']))
         if self.weights['cldice'] > 0:
-            parts.append('{:g}*cldice(iters={})'.format(self.weights['cldice'], self.cldice_iters))
+            detail = 'iters={}'.format(self.cldice_iters)
+            if self.cldice_mode == 'adaptive':
+                detail += ', adaptive kappa={:g}, ema_alpha={:g}'.format(
+                    self.cldice_kappa, CLDICE_ADAPTIVE_EMA_ALPHA)
+            parts.append('{:g}*cldice({})'.format(self.weights['cldice'], detail))
         if self.weights['boundary'] > 0:
             parts.append('{:g}*boundary'.format(self.weights['boundary']))
         return 'total = {}  (eps={:g})'.format(' + '.join(parts), self.eps)
+
+    def _adaptive_cldice_weight(self, cldice_detached):
+        """Update the detached topology-similarity EMA and return ``w_eff``.
+
+        Rule (documented reconstruction, not DECL's exact rule)::
+
+            S_batch = clamp(1 - clDice_batch, 0, 1)
+            S_ema   = 0.9 * S_ema + 0.1 * S_batch
+            w_eff   = clamp(w0 * (1 + kappa * (1 - S_ema)), 0, 2 * w0)
+
+        The first call initializes the EMA from the batch value.  The EMA is
+        updated only in training mode; evaluation forwards reuse the frozen
+        state so reported/validation values remain deterministic.
+        """
+        similarity = (1.0 - cldice_detached).clamp(0.0, 1.0)
+        ema = self._cldice_similarity_ema
+        if ema is not None and ema.device != similarity.device:
+            ema = ema.to(similarity.device)
+            self._cldice_similarity_ema = ema
+        if ema is None:
+            ema = similarity.detach().clone()
+            self._cldice_similarity_ema = ema
+        elif self.training:
+            ema.mul_(CLDICE_ADAPTIVE_EMA_ALPHA).add_(
+                similarity, alpha=1.0 - CLDICE_ADAPTIVE_EMA_ALPHA)
+        w0 = self.weights['cldice']
+        w_eff = w0 * (1.0 + self.cldice_kappa * (1.0 - ema))
+        return w_eff.clamp(min=0.0, max=2.0 * w0)
 
     def forward(self, logits, target, *, distance_map=None):
         if target.dim() == 3:  # [B, H, W] -> [B, 1, H, W], adapted once here
@@ -365,8 +487,17 @@ class SegmentationLoss(nn.Module):
                 components['dice'] = dice.detach()
             if self.weights['cldice'] > 0:
                 cldice = soft_cldice_loss(p32, y32, self.cldice_iters, self.eps)
-                total = total + self.weights['cldice'] * cldice
-                components['cldice'] = cldice.detach()
+                if self.cldice_mode == 'adaptive':
+                    # The feedback weight is computed from the detached batch
+                    # value, so the clDice gradient path stays single and the
+                    # EMA never receives gradients.
+                    w_eff = self._adaptive_cldice_weight(cldice.detach())
+                    total = total + w_eff * cldice
+                    components['cldice'] = cldice.detach()
+                    components['cldice_w_eff'] = w_eff.detach()
+                else:
+                    total = total + self.weights['cldice'] * cldice
+                    components['cldice'] = cldice.detach()
             if self.weights['boundary'] > 0:
                 if distance_map is None:
                     raise ValueError('boundary term enabled (--loss_boundary_weight > 0) '
@@ -387,10 +518,12 @@ def build_segmentation_loss(args):
     """Build the composable criterion from parsed arguments.
 
     Reads ``--loss_*`` settings with :data:`LOSS_DEFAULTS` fallbacks so old
-    configs (missing keys) resolve to the documented defaults.  Validation
-    happens once, here: weights finite, nonnegative, at least one positive;
-    BCE or Dice positive when a geometric term is enabled; positive integer
-    iteration count when clDice is active.
+    configs (missing keys) resolve to the documented defaults (clDice mode
+    ``fixed``, kappa ``1.0``).  Validation happens once, here: weights finite,
+    nonnegative, at least one positive; BCE or Dice positive when a geometric
+    term is enabled; positive integer iteration count when clDice is active;
+    valid clDice mode and kappa, with adaptive requiring a positive clDice
+    weight.
     """
     cfg = {key: getattr(args, key, default) for key, default in LOSS_DEFAULTS.items()}
     return SegmentationLoss(
@@ -398,4 +531,6 @@ def build_segmentation_loss(args):
         dice_weight=cfg['loss_dice_weight'],
         cldice_weight=cfg['loss_cldice_weight'],
         boundary_weight=cfg['loss_boundary_weight'],
-        cldice_iters=cfg['loss_cldice_iters'])
+        cldice_iters=cfg['loss_cldice_iters'],
+        cldice_mode=cfg['loss_cldice_mode'],
+        cldice_kappa=cfg['loss_cldice_kappa'])

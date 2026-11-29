@@ -23,11 +23,17 @@ Variants (both zero-initialized residuals on the bottleneck feature):
         becomes the learned LL band, the original high bands are preserved,
         and the fixed Haar synthesis reconstructs a full-resolution feature.
         The output gate is a scalar initialized to exactly 0.0.
-    plain: matched-parameter control using the same Haar split, the same
-        low/high projections, depthwise 3x3 convolutions without sigmoid
-        (same shapes/count as the gates), plain concat, and the same 1x1
-        projection and synthesis. It tests whether the cross-gated sigmoid
-        fusion helps beyond the same-capacity plain convolution path.
+    plain: control (named ``haarctrl`` in the results tables) that shares the
+        Haar split.  It uses the same Haar split, the same low/high
+        projections, depthwise 3x3 convolutions without sigmoid (same shapes
+        and count as the gates), plain concat, and the same 1x1 projection
+        and synthesis -- exactly parameter matched at channels=32 (6,881
+        parameters either way, counted from these constructors).  Precise
+        contrast (ticket 53 fix 7): this control isolates the sigmoid
+        cross-gating fusion ONLY and shares the Haar split, so what it
+        isolates is not the Haar decomposition (both arms decompose with the
+        same analysis/synthesis transform) but gated-vs-plain fusion at a
+        fixed transform.
 
 The control deliberately uses the same Haar split (not the plan's avg-pool
 split) so the comparison isolates the fusion mechanism at an exactly matched

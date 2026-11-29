@@ -64,8 +64,14 @@ sequential residual algebra::
     p_H = conv3x3(cat[L, H])                  # plain feature, no sigmoid
     fused = conv3x3(cat[p_H, p_L])
 
-It is therefore exactly parameter-matched to ``corrected`` while containing no
-learned gating.
+Precise contrast (ticket 53 fix 7): ``plain`` is exactly parameter-matched
+to ``corrected`` and isolates cross-gating ONLY -- it has
+no learned cross gating, but it retains the spectral branch
+including its sigmoid gate
+(``self.spectral_gate``, ``sigmoid(BN(conv3x3(Re(fft2(.)))))``) and the same
+FFT/magnitude filter, branch projections and output convolutions.  The
+``corrected``-vs-``plain`` contrast therefore speaks to the cross-gating
+algebra alone and cannot separate the spectral branch or the FFT.
 
 Reading notes (notation in the implementation brief)
 ----------------------------------------------------

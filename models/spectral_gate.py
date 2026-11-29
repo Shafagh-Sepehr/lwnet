@@ -34,7 +34,17 @@ Variants (one serialized key ``spectral_gate``)
 -----------------------------------------------
 * ``fft``: ``y = abs(ifft2(sigmoid(W(Re(fft2(x)))) * fft2(x)))``.
 * ``gap``: parameter-matched control; ``gate = sigmoid(W(GAP(x)))`` squashed
-  to a channel gate, ``y = x * gate`` (no Fourier transform).
+  to a channel gate, ``y = x * gate`` (no Fourier transform).  Precise
+  contrast (ticket 53 fix 7): ``gap``
+  does not isolate the Fourier transform alone.
+  Besides removing the FFT it changes the gate-input granularity
+  (a channel-constant GAP descriptor instead of the per-pixel
+  ``Re(fft2(.))`` map) and the BatchNorm normalization scope: the gate BN
+  sees ``(B, r, 1, 1)`` -- only ``B`` values per channel, falling back to
+  frozen running statistics at batch 1 -- versus ``(B, r, H, W)`` for
+  ``fft``/``phase``.  The fft-vs-gap contrast therefore bundles transform,
+  gate granularity and normalization shape; only ``fft`` vs ``phase``
+  isolates a single choice (magnitude ``abs`` vs real-part readout).
 * ``phase``: identical to ``fft`` except ``y = Re(ifft2(...))`` instead of
   ``abs`` (the phase-collapse ablation).
 

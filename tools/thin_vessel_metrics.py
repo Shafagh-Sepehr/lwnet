@@ -5,6 +5,30 @@ computed at the run's extracted source threshold (``opt_t`` from
 ``training_performance.csv``) on the FOV-masked domain by default, matching the
 declared source-only DG protocol.  Outputs go to ``--out``.
 
+What the proxy measures (and what it does not)
+----------------------------------------------
+These are cheap DIAGNOSTIC proxies computed on binarized maps, not a
+branch-level topology evaluation:
+
+* The "thin band" is defined by a fixed pixel EDT radius, so the outer rim of
+  a THICK vessel (and of a FOV-clipped thick blob) counts as "thin" while its
+  interior does not.  ``thin_recall`` and ``skeleton_coverage`` are recall
+  only: they cannot see spurious predicted pixels (a thick or over-predicted
+  mask inflates them).  Fixed pixel radii also change meaning across
+  resolutions (~6x across the declared datasets).
+* The connectivity score counts matched-branch continuity failures.  A GT
+  branch is a connected component of the dilated GT corridor; a branch with
+  more than one predicted fragment contributes one failure per extra fragment
+  (a break) and a branch with no predicted fragment contributes one failure
+  (a MISS).  **Missing branches count as failures** (the chosen ticket-53
+  policy): an empty or absent prediction pays one failure per branch and can
+  never score as best, in contrast to the legacy raw fragment count below.
+* ``connectivity_components`` is the legacy raw count of predicted fragments
+  inside the corridor, kept as a labeled diagnostic only (it is not normalized
+  by vessel length and an absent prediction trivially yields 0 fragments --
+  never rank runs on this column alone).  Compare runs on the same dataset
+  only.
+
 Formulas (per image; ``GT`` and ``pred`` are binary on the FOV domain)
 ---------------------------------------------------------------------
 Thin-GT recall
@@ -23,13 +47,21 @@ Skeleton coverage
     dilation iteration with skimage's default 3x3 cross footprint (1 px in the
     four axis directions, diagonal neighbours not included).  Higher is better.
     Images with no skeleton pixels (empty GT) are NaN.
-Connectivity proxy
+Connectivity failure score (primary; lower is better)
+    ``corridor = dilate2(GT)`` (two dilation iterations, default footprint);
+    GT branches are the 8-connected components of ``corridor``; predicted
+    fragments are the 8-connected components of ``pred & corridor``.  Per
+    branch, ``connectivity_failures`` adds ``max(0, fragments - 1)`` for a
+    broken branch and ``+1`` for a missed branch.  ``connectivity_coverage``
+    is the fraction of branches detected at least once (explicit coverage).
+    Images with no GT branch are NaN and excluded from the means.  A perfect
+    prediction scores 0; an absent prediction scores one failure per branch.
+Connectivity proxy (legacy diagnostic; lower is better, NOT a score)
     ``components = label(pred & dilate2(GT), connectivity=2).max()`` where
-    ``dilate2`` is two binary-dilation iterations with the default footprint and
-    ``label`` uses 8-connectivity.  Lower is better continuity: a prediction
-    broken into many pieces inside the GT corridor yields a larger count.  Note
-    this is a raw component *count*, not normalised by vessel length, so compare
-    runs on the same dataset only.
+    ``label`` uses 8-connectivity.  A prediction broken into many pieces
+    inside the GT corridor yields a larger count.  Note this is a raw
+    component *count*, not normalised by vessel length, so compare runs on
+    the same dataset only.
 
 Choices:
 * Threshold: the same ``opt_t`` source threshold used for the main protocol
@@ -108,10 +140,39 @@ def image_metrics(
         else 0
     )
 
+    # Ticket 53 fix 2: matched-branch continuity failures.  Missing branches
+    # count as failures, so an absent prediction scores one failure per GT
+    # branch instead of the legacy "0 components looks optimal".
+    branch_labels = label(corridor, connectivity=2)
+    n_branches = int(branch_labels.max())
+    fragment_labels = label(components_map, connectivity=2)
+    n_missed = 0
+    n_failures = 0
+    for branch_id in range(1, n_branches + 1):
+        branch_mask = branch_labels == branch_id
+        fragments = set(np.unique(fragment_labels[branch_mask & components_map]))
+        fragments.discard(0)
+        n_fragments = len(fragments)
+        if n_fragments == 0:
+            n_missed += 1
+            n_failures += 1
+        else:
+            n_failures += max(0, n_fragments - 1)
+    if n_branches > 0:
+        coverage = float(n_branches - n_missed) / n_branches
+    else:
+        coverage = float("nan")
+
     return {
         "thin_recall": thin_recall,
         "skeleton_coverage": skeleton_coverage,
         "connectivity_components": float(components),
+        "connectivity_failures": (
+            float(n_failures) if n_branches > 0 else float("nan")
+        ),
+        "connectivity_coverage": coverage,
+        "n_gt_branches": n_branches,
+        "n_missed_branches": n_missed,
         "n_thin_pixels": n_thin,
         "n_skeleton_pixels": n_skeleton,
         "n_pred_pixels": int(binary.sum()),
@@ -150,6 +211,7 @@ def evaluate_run(
                         "dataset": dataset,
                         "image": record.name,
                         "threshold": threshold,
+                        "threshold_hex": ec.threshold_to_hex(threshold),
                         "thin_radius": thin_radius,
                         "fov": fov,
                         **metrics,
@@ -170,13 +232,18 @@ def dataset_means(frame: pd.DataFrame) -> pd.DataFrame:
         thin = group["thin_recall"].to_numpy(dtype=float)
         coverage = group["skeleton_coverage"].to_numpy(dtype=float)
         components = group["connectivity_components"].to_numpy(dtype=float)
+        failures = group["connectivity_failures"].to_numpy(dtype=float)
+        branch_coverage = group["connectivity_coverage"].to_numpy(dtype=float)
         thin_defined = thin[~np.isnan(thin)]
         coverage_defined = coverage[~np.isnan(coverage)]
+        failures_defined = failures[~np.isnan(failures)]
+        branch_coverage_defined = branch_coverage[~np.isnan(branch_coverage)]
         records.append(
             {
                 "run": run,
                 "dataset": dataset,
                 "threshold": float(group["threshold"].iloc[0]),
+                "threshold_hex": str(group["threshold_hex"].iloc[0]),
                 "thin_radius": float(group["thin_radius"].iloc[0]),
                 "fov": str(group["fov"].iloc[0]),
                 "n_images": int(len(group)),
@@ -186,6 +253,15 @@ def dataset_means(frame: pd.DataFrame) -> pd.DataFrame:
                 else float("nan"),
                 "skeleton_coverage_mean": float(coverage_defined.mean())
                 if coverage_defined.size
+                else float("nan"),
+                "n_failures_defined": int(failures_defined.size),
+                "connectivity_failures_mean": float(failures_defined.mean())
+                if failures_defined.size
+                else float("nan"),
+                "connectivity_coverage_mean": float(
+                    branch_coverage_defined.mean()
+                )
+                if branch_coverage_defined.size
                 else float("nan"),
                 "connectivity_components_mean": float(components.mean()),
                 "connectivity_components_sd": float(components.std(ddof=1))
@@ -202,22 +278,27 @@ def print_means(means: pd.DataFrame, run: str) -> None:
     if means.empty:
         print("no datasets evaluated")
         return
-    header = "{:<10} {:>5} {:>11} {:>11} {:>11} {:>10}".format(
-        "dataset", "n", "thin_recall", "skel_cov", "components", "radius"
+    header = "{:<10} {:>5} {:>11} {:>11} {:>11} {:>10} {:>10}".format(
+        "dataset", "n", "thin_recall", "skel_cov", "failures", "branch_cov",
+        "radius"
     )
     print(header)
     print("-" * len(header))
     for _, row in means.iterrows():
         print(
-            "{:<10} {:>5d} {:>11.4f} {:>11.4f} {:>11.2f} {:>10.1f}".format(
+            "{:<10} {:>5d} {:>11.4f} {:>11.4f} {:>11.2f} {:>10.4f} {:>10.1f}".format(
                 row["dataset"],
                 int(row["n_images"]),
                 row["thin_recall_mean"],
                 row["skeleton_coverage_mean"],
-                row["connectivity_components_mean"],
+                row["connectivity_failures_mean"],
+                row["connectivity_coverage_mean"],
                 row["thin_radius"],
             )
         )
+    print("(scored {} images; legacy connectivity_components is a "
+          "diagnostic raw fragment count, not a score)".format(
+        int(means["n_images"].sum())))
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -305,14 +386,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     per_image_csv = osp.join(
         out_dir, "thin_metrics_{}.csv".format(args.run)
     )
-    frame.to_csv(per_image_csv, index=False)
+    # NIT-1: explicit exact float writing on threshold-bearing CSVs; the
+    # canonical threshold identity is the threshold_hex column.
+    frame.to_csv(per_image_csv, index=False, float_format=ec.exact_float_format)
     print("\nwrote {}".format(per_image_csv))
 
     means = dataset_means(frame)
     means_csv = osp.join(
         out_dir, "thin_metrics_{}_means.csv".format(args.run)
     )
-    means.to_csv(means_csv, index=False)
+    means.to_csv(means_csv, index=False, float_format=ec.exact_float_format)
     print("wrote {}".format(means_csv))
     print_means(means, args.run)
     return 0
