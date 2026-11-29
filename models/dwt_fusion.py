@@ -23,14 +23,17 @@ Variants (both zero-initialized residuals on the bottleneck feature):
         becomes the learned LL band, the original high bands are preserved,
         and the fixed Haar synthesis reconstructs a full-resolution feature.
         The output gate is a scalar initialized to exactly 0.0.
-    plain: matched-parameter control using the same Haar split, the same
+    plain: fusion control on the same Haar split, using the same
         low/high projections, depthwise 3x3 convolutions without sigmoid
         (same shapes/count as the gates), plain concat, and the same 1x1
-        projection and synthesis. It tests whether the cross-gated sigmoid
-        fusion helps beyond the same-capacity plain convolution path.
+        projection and synthesis. Parameter-identical to ``dwt`` (6,881
+        parameters at C=32). It isolates the cross-gated sigmoid fusion
+        only: the control shares the Haar split and synthesis with ``dwt``,
+        so this contrast cannot separate a Haar-decomposition effect from a
+        capacity effect (no non-Haar capacity control exists).
 
-The control deliberately uses the same Haar split (not the plan's avg-pool
-split) so the comparison isolates the fusion mechanism at an exactly matched
+The control deliberately shares the Haar split (not the plan's avg-pool
+split) so the comparison isolates the fusion mechanism at an identical
 parameter budget. An avg-pool split would change both the decomposition and
 the fusion; it is left as a separate follow-up if S4 shows signal.
 
@@ -153,7 +156,11 @@ class HaarDWTFusion(nn.Module):
 
 
 class HaarPlainControl(nn.Module):
-    """Matched-parameter plain concat control on the same Haar split."""
+    """Fusion control sharing the Haar split: plain concat, no sigmoid gates.
+
+    Isolates the cross-gated sigmoid fusion only; the Haar split and
+    synthesis are shared with HaarDWTFusion (parameter counts identical).
+    """
 
     def __init__(self, channels=32):
         super(HaarPlainControl, self).__init__()

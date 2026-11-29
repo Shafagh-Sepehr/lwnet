@@ -83,6 +83,17 @@ def cutoff_accuracy(preds, gts):
     optimal_threshold = thresholds[accuracies.argmax()]
     return optimal_threshold
 
+def exact_float_format(value):
+    """Canonical exact serialization for floats written to perf CSVs.
+
+    Ticket 53 fix 4: the exact ``repr()`` decimal round-trips through Python
+    ``float()`` (and pandas' round-trip parser), so threshold values such as
+    ``opt_t`` survive the CSV boundary bit-exactly.  The ONE reconstruction
+    path for ``opt_t`` is ``tools.eval_common.read_source_threshold``.
+    """
+    return repr(float(value))
+
+
 def compute_performance(preds, gts, save_path=None, opt_threshold=None, cut_off='dice', mode='train'):
 
     fpr, tpr, thresholds = roc_curve(gts, preds)
@@ -173,14 +184,23 @@ if __name__ == '__main__':
     global_auc_tr, acc_tr, dice_tr, mcc_tr, spec_tr, sens_tr, opt_thresh_tr =\
         compute_performance(preds, gts, save_path=save_path, opt_threshold=None, cut_off=cut_off, mode='train')
 
+    # opt_t_hex: exact threshold serialization (ticket 53 fix 4).  The float
+    # opt_t column alone does not survive CSV round-trips through pandas'
+    # default parser (measured: 0.42745098039215684 -> 0.4274509803921568,
+    # flipping strict-> decisions at uint8 bin boundaries); the canonical
+    # representation is float.hex(), reconstructed in exactly one evaluator
+    # path (tools/eval_common.py threshold_from_hex).  Old readers ignore the
+    # extra column.
     perf_df_train = pd.DataFrame({'auc': global_auc_tr,
                                 'acc': acc_tr,
                                 'dice/F1': dice_tr,
                                 'MCC': mcc_tr,
                                 'spec': spec_tr,
                                 'sens': sens_tr,
-                                'opt_t': opt_thresh_tr}, index=[0])
-    perf_df_train.to_csv(perf_csv_path, index=False)
+                                'opt_t': opt_thresh_tr,
+                                'opt_t_hex': float(opt_thresh_tr).hex()}, index=[0])
+    # Exact float writing (ticket 53 fix 4 NIT): threshold-bearing output.
+    perf_df_train.to_csv(perf_csv_path, index=False, float_format=exact_float_format)
 
     print('* Analyzing performance in {} validation set'.format(train_dataset))
     perf_csv_path = osp.join(save_path, 'validation_performance.csv')
@@ -195,7 +215,7 @@ if __name__ == '__main__':
                                   'MCC': mcc_vl,
                                   'spec': spec_vl,
                                   'sens': sens_vl}, index=[0])
-    perf_df_train.to_csv(perf_csv_path, index=False)
+    perf_df_train.to_csv(perf_csv_path, index=False, float_format=exact_float_format)
 
     print('*Analyzing performance in {} test set'.format(test_dataset))
     print('* Reading predictions from {}'.format(path_test_preds))
@@ -221,7 +241,7 @@ if __name__ == '__main__':
                                  'MCC': mcc_test,
                                  'spec': spec_test,
                                  'sens': sens_test}, index=[0])
-    perf_df_test.to_csv(perf_csv_path, index=False)
+    perf_df_test.to_csv(perf_csv_path, index=False, float_format=exact_float_format)
     print('* Done')
     print('AUC in Train/Val/Test set is {:.4f}/{:.4f}/{:.4f}'.format(global_auc_tr, global_auc_vl, global_auc_test))
     print('Accuracy in Train/Val/Test set is {:.4f}/{:.4f}/{:.4f}'.format(acc_tr, acc_vl, acc_test))

@@ -35,14 +35,19 @@ conv on the U2 decoder feature (the refinement stream); both are ordinary
 
 Variants:
     corrected: complementary sigmoid gate beta as above.
-    plain: matched-budget control. Same branch convolutions, same edge path,
-        fixed 0.5 blend and no sigmoid. The removed gate convolution
+    plain: gating control. Same branch convolutions, same edge path, fixed
+        0.5 blend and no sigmoid. The removed gate convolution
         (2C -> C, 3x3, 18C^2 + C params) is replaced by an ordinary
         parameter-identical 3x3 convolution (2C -> C) on the same concatenated
         input, added to the blend. At C = 16 both variants have exactly
-        10,337 parameters (37C^2 + 54C + 1); the control therefore has the same
-        capacity and input access with gating removed. The additive compensation
-        term is a control-grade capacity stand-in, not a plain concat fusion.
+        10,337 parameters (37C^2 + 54C + 1), so capacity and input access are
+        held constant and the contrast isolates the sigmoid gate. Caveat: the
+        plain path is purely linear (no sigmoid, ReLU or any other
+        nonlinearity anywhere), so a corrected-vs-plain difference conflates
+        gating with nonlinearity as such -- an artificially weak control
+        unless paired with a nonlinearity-matched one. The additive
+        compensation term is a control-grade capacity stand-in, not a plain
+        concat fusion.
 """
 
 import torch
@@ -74,12 +79,13 @@ class SarfFusion(nn.Module):
 
 
 class SarfPlainControl(nn.Module):
-    """Matched-budget plain control: fixed 0.5 blend, no gate, no sigmoid.
+    """Gating control: fixed 0.5 blend, no gate, no sigmoid.
 
     ``compensate`` is an ordinary 3x3 convolution with the same shape and
     parameter count as the removed gate convolution. It consumes the same
-    concatenated branch input and is added to the fixed blend, keeping the
-    control capacity- and input-matched without gating.
+    concatenated branch input and is added to the fixed blend, so the control
+    is parameter- and input-matched without gating -- but purely linear, so
+    the contrast conflates gating with nonlinearity (see module docstring).
     """
 
     def __init__(self, channels=16):

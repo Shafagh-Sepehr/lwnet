@@ -17,9 +17,15 @@ Variants:
         forward uses the clamped scale, backward passes the gradient through
         the unclamped raw scale so the branch cannot freeze at identity.
         Amplification-only control-grade proxy for the closest honest
-        MPCR-literal behavior. It is not a faithful MPCR implementation.
-    plain: out = f + Conv1x1(f), no gate. Parameter-matched plain-capacity
-        control (same 1x1 parameter count as corrected), zero-initialized.
+        MPCR-literal behavior; it isolates the availability of suppression
+        (g < 1): gain range [1, 2) versus corrected's (0, 2), and it carries
+        one extra trainable scalar (gate_scale) relative to corrected. It is
+        not a faithful MPCR implementation.
+    plain: out = f + Conv1x1(f), no gate. Same Conv1x1 parameter count as
+        corrected (one C->C 1x1, zero-initialized), but it changes both the
+        operation (multiplicative global gate -> additive local projection)
+        and the receptive field (global GAP descriptor -> per-pixel 1x1), so
+        it is not an isolation of gating alone.
 """
 
 import torch
@@ -69,7 +75,12 @@ class SEProtoGate(nn.Module):
 
 
 class PlainProtoControl(nn.Module):
-    """Matched-budget control: f + Conv1x1(f), no gating."""
+    """Operation control: f + Conv1x1(f), no gating.
+
+    Same Conv1x1 parameter count as CorrectedProtoGate, but the operation
+    changes from a multiplicative global gate to an additive local
+    projection and the receptive field from global to 1x1.
+    """
 
     def __init__(self, channels):
         super(PlainProtoControl, self).__init__()

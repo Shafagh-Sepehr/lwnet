@@ -18,6 +18,13 @@ Key conventions mirrored from ``analyze_results.py``:
   convention (``1`` when both sums are zero).
 * The source threshold is the ``opt_t`` column of
   ``<results-root>/<train-dataset>/experiments/<run>/perf/training_performance.csv``.
+  Exact serialization (ticket 53 fix 4): ``float.hex()`` in the ``opt_t_hex``
+  column is the ONE canonical representation and reconstruction happens only
+  in :func:`threshold_from_hex` (via :func:`read_source_threshold`).  CSVs
+  written before the fix have only the ``opt_t`` cell, which is parsed from
+  its raw text with Python's correctly-rounded ``float()`` -- never with
+  pandas' default float parser, which perturbs values at bin boundaries
+  (measured: 0.42745098039215684 -> 0.4274509803921568).
 
 These tools are CPU-only and never write inside ``results/*/perf``.
 """
@@ -220,16 +227,48 @@ def iter_dataset_images(
         )
 
 
+def threshold_to_hex(value: float) -> str:
+    """Canonical exact threshold serialization (ticket 53 fix 4).
+
+    ``float.hex()`` is lossless and unambiguous; pair it with
+    :func:`threshold_from_hex` as the single reconstruction path.
+    """
+    return float(value).hex()
+
+
+def threshold_from_hex(text: str) -> float:
+    """Single evaluator path reconstructing a threshold serialized by
+    :func:`threshold_to_hex` (ticket 53 fix 4)."""
+    return float.fromhex(text)
+
+
+def exact_float_format(value: float) -> str:
+    """Exact float formatter for threshold-bearing ``to_csv`` calls.
+
+    Ticket 53 fix 4 (alignment-pass NIT): pin explicit exact float writing
+    and never rely on pandas' default float formatting -- ``repr`` of the
+    float round-trips bit-exactly through Python ``float()``.
+    """
+    return repr(float(value))
+
+
 def read_source_threshold(
     results_root: str, run: str, train_dataset: str = "DRIVE"
 ) -> float:
-    """Read ``opt_t`` exactly as analyze_results writes it.
+    """Read ``opt_t`` exactly as analyze_results writes it (ticket 53 fix 4).
 
     ``analyze_results.py`` derives the threshold with
     ``cutoff_dice`` over ``np.linspace(0, 1, 256)`` on the training split and
     serializes it in ``training_performance.csv``.  The archived artifacts make
     that CSV the canonical source; a missing file or column is an error rather
     than a silently invented threshold.
+
+    Reconstruction order (one canonical path):
+    1. ``opt_t_hex`` -> :func:`threshold_from_hex` (exact by construction);
+    2. legacy CSVs without ``opt_t_hex``: the raw ``opt_t`` cell text parsed
+       with Python's correctly-rounded ``float()`` (the pandas default parser
+       loses a ULP at bin boundaries, flipping strict-``>`` decisions for
+       uint8 prediction values sitting exactly on the threshold).
     """
     perf_csv = osp.join(
         results_root,
@@ -244,12 +283,25 @@ def read_source_threshold(
             "no source threshold at {}; run analyze_results.py for this run "
             "or pass --source-threshold".format(perf_csv)
         )
-    frame = pd.read_csv(perf_csv)
-    if "opt_t" not in frame.columns or frame.empty:
+    frame = pd.read_csv(perf_csv, dtype=str)
+    if frame.empty:
+        raise ValueError(
+            "{} is empty; expected an 'opt_t' column".format(perf_csv)
+        )
+    if "opt_t_hex" in frame.columns:
+        cell = frame["opt_t_hex"].iloc[0]
+        if isinstance(cell, str) and cell.strip():
+            return threshold_from_hex(cell.strip())
+    if "opt_t" not in frame.columns:
         raise ValueError(
             "{} is missing a non-empty 'opt_t' column".format(perf_csv)
         )
-    return float(frame["opt_t"].iloc[0])
+    cell = frame["opt_t"].iloc[0]
+    if not isinstance(cell, str) or not cell.strip():
+        raise ValueError(
+            "{} is missing a non-empty 'opt_t' column".format(perf_csv)
+        )
+    return float(cell.strip())
 
 
 def dice_score(actual, predicted) -> float:

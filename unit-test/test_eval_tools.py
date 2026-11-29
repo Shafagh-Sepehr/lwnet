@@ -187,6 +187,10 @@ class TestThinVesselMetrics(unittest.TestCase):
         metrics = tv.image_metrics(pred.astype(float), gt, mask, 0.5, 2.0)
         self.assertEqual(metrics["n_thin_pixels"], 12)
         self.assertAlmostEqual(metrics["thin_recall"], 11.0 / 12.0, places=15)
+        # Ticket 53 fix 2 (canonical per-branch): the 1-px gap splits the
+        # corridor branch into two predicted fragments -> (2 - 1) = 1
+        # failure; the legacy raw fragment count stays byte-unchanged at 2.
+        self.assertEqual(metrics["connectivity_failures"], 1.0)
         self.assertEqual(metrics["connectivity_components"], 2.0)
 
     def test_thick_blob_interior_excluded_from_thin_band(self):
@@ -216,7 +220,7 @@ class TestThinVesselMetrics(unittest.TestCase):
             metrics["skeleton_coverage"], 15.0 / 25.0, places=15
         )
 
-    def test_connectivity_counts_components_in_gt_corridor(self):
+    def test_connectivity_counts_failures_in_gt_corridor(self):
         gt = np.zeros((16, 16), dtype=bool)
         gt[8, 2:14] = True
         pred = np.zeros((16, 16), dtype=bool)
@@ -225,6 +229,10 @@ class TestThinVesselMetrics(unittest.TestCase):
         mask = np.ones((16, 16), dtype=bool)
 
         metrics = tv.image_metrics(pred.astype(float), gt, mask, 0.5, 2.0)
+        # Ticket 53 fix 2 (canonical per-branch): the two stubs are two
+        # fragments of one corridor branch -> (2 - 1) = 1 failure; the legacy
+        # raw fragment count stays byte-unchanged at 2.
+        self.assertEqual(metrics["connectivity_failures"], 1.0)
         self.assertEqual(metrics["connectivity_components"], 2.0)
 
     def test_mask_is_honoured(self):
@@ -396,6 +404,14 @@ class TestCliSmoke(unittest.TestCase):
         self.assertAlmostEqual(row["thin_recall_mean"], 0.5, places=15)
         self.assertAlmostEqual(
             row["skeleton_coverage_mean"], 0.5, places=15
+        )
+        # Ticket 53 fix 2 (canonical per-branch): image 1 is a perfect
+        # 1-branch prediction (0 failures); image 2 is empty on a 1-branch
+        # GT (1 missed branch) -> mean 0.5.  The legacy raw fragment count
+        # is restored byte-unchanged (1 and 0 -> mean 0.5) as a labeled
+        # non-ranking diagnostic.
+        self.assertAlmostEqual(
+            row["connectivity_failures_mean"], 0.5, places=15
         )
         self.assertAlmostEqual(
             row["connectivity_components_mean"], 0.5, places=15

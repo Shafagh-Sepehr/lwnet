@@ -10,8 +10,13 @@ feature-off-equivalent at initialization.
 Labels:
     corrected: C3-corrected (CFF prose form),
         Cat(A * g_B, B * g_A) with g_X = sigmoid(DWConv3x3(X)).
-    plain: matched-budget control, project(Cat(A, B)) with an ordinary 3x3
-        convolution and no gates.
+    plain: control for the cross-gating algebra only, project(Cat(A, B)) with
+        an ordinary 3x3 convolution and no gates.  It is NOT
+        capacity-matched: at any width C it is 2*(9C+C) parameters lighter
+        than ``corrected`` (the two depthwise 3x3 gate convolutions -- 320
+        parameters at C=16: 4,625 vs 4,945), and its fusion projection sees
+        a 3x3 receptive field where ``corrected``'s gates add a preceding
+        depthwise 3x3 (effective 5x5).
     literal: CFF-literal (FDPR Eqs. 13-15 as printed), a degenerate
         comparator only. The printed product W_low * W_high appears twice
         because element-wise multiplication commutes, so the fused tensor is
@@ -19,8 +24,9 @@ Labels:
 
 The 3x3 output projection is shared by all three variants: it is the seam
 adaptation from the published 2C-wide fusion tensor back to the 16-channel
-U2 decoder feature, and it keeps the plain control capacity-matched. It is
-not part of FDPR's published Eq. 15 fusion.
+U2 decoder feature. It is not part of FDPR's published Eq. 15 fusion. The
+shared projection does not make the plain control capacity-matched; the two
+gate convolutions account for the 320-parameter gap at C=16.
 """
 
 import torch
@@ -50,7 +56,12 @@ class CrossGatedFusion(nn.Module):
 
 
 class PlainConcatFusion(nn.Module):
-    """Matched-budget plain control: concat plus one ordinary 3x3 conv."""
+    """Cross-gating control: concat plus one ordinary 3x3 conv.
+
+    Isolates the cross-gating algebra only. 320 parameters lighter than
+    CrossGatedFusion at C=16 (2 * (9C + C) gate parameters removed) and a 3x3
+    fusion receptive field versus the gated form's effective 5x5.
+    """
 
     def __init__(self, channels=16):
         super(PlainConcatFusion, self).__init__()
