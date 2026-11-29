@@ -21,10 +21,9 @@ SCALE_ORDER = ['quarter', 'half', 'full']
 BRIDGE_TYPES = ['none', 'scalar', 'channel']
 U2_ARCHS = ['unet', 'fr_multi']
 
-# D024: the retained compound reference has 83,519 trainable parameters and
-# the combined-stack budget caps the total at 150,000.  The budget applies to
-# the W-Net reference family (model_name='wnet'); other architectures are not
-# part of the D024 arithmetic and are left unchanged.
+# D024 caps the actual trainable count of standard W-Net with U-Net U2 at
+# 150,000. The compound reference is informational; big W-Net and FR-U2 are
+# legacy architectures outside this cap and remain constructible.
 REFERENCE_COMPOUND_PARAMS = 83519
 MAX_TOTAL_PARAMS = 150000
 
@@ -206,23 +205,22 @@ def validate_dwt_fusion(dwt_fusion, model_name, u2_arch):
 
 def validate_param_budget(model, max_total=MAX_TOTAL_PARAMS,
                           reference_params=REFERENCE_COMPOUND_PARAMS):
-    """Enforce the D024 total-parameter cap on the combined W-Net stack.
+    """Enforce D024 on standard W-Net; report excluded architectures as such.
 
-    The total is the 83,519-parameter compound reference plus the parameter
-    delta of every enabled opt-in module.  Raises ``ValueError`` when the
-    total exceeds ``max_total``; returns the budget report otherwise.
+    The cap uses the actual trainable model parameters, not the compound
+    reference plus module deltas. Returns the report for every W-Net variant.
     """
     if not hasattr(model, 'parameter_budget'):
         return None
     report = model.parameter_budget(reference_params=reference_params)
     report['max_total'] = int(max_total)
-    if report['total'] > report['max_total']:
+    if report['scope'] == 'standard_wnet' and report['total'] > report['max_total']:
         enabled = ', '.join(sorted(report['deltas'])) or 'none'
         raise ValueError(
-            'D024 parameter budget exceeded: reference {} + enabled opt-in '
-            'deltas {} = {} > {} (enabled modules: {})'.format(
-                report['reference'], report['delta_total'], report['total'],
-                report['max_total'], enabled))
+            'D024 parameter budget exceeded: actual trainable {} > {} '
+            '(enabled modules: {}; reference {}; opt-in deltas {})'.format(
+                report['total'], report['max_total'], enabled,
+                report['reference'], report['delta_total']))
     return report
 
 
@@ -235,10 +233,11 @@ def format_param_budget(report):
         for name, count in sorted(report['deltas'].items())) or 'none'
     return ('param_budget: reference={reference} enabled=({enabled}) '
             'delta={delta_total} total={total} max_total={max_total} '
-            'trainable={trainable}').format(
+            'trainable={trainable} scope={scope}').format(
                 reference=report['reference'], enabled=enabled,
                 delta_total=report['delta_total'], total=report['total'],
-                max_total=report['max_total'], trainable=report['trainable'])
+                max_total=report['max_total'], trainable=report['trainable'],
+                scope=report.get('scope', 'unspecified'))
 
 
 def validate_u2_arch(u2_arch, fr_u2_base_channels, fr_u2_dilations,
@@ -484,14 +483,10 @@ class wnet(torch.nn.Module):
                  cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
                  structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
                  fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
-                 cross_gate_fusion='none', sarf_fusion='none', proto_gate='none',
-                 dwt_fusion='none', spectral_gate='none', msfpm_lite='none',
-                 dsea_fusion='none'):
+                 cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
+                 spectral_gate='none', dsea_fusion='none', sarf_fusion='none',
+                 msfpm_lite='none'):
         super(wnet, self).__init__()
-        if spectral_gate != 'none' and msfpm_lite != 'none':
-            raise ValueError(
-                'msfpm_lite and spectral_gate both target the U2 bottleneck seam; '
-                'enable at most one')
         if fr_lite:
             if len(layers) != 3:
                 raise ValueError('FR-WNet-Lite requires the three-level wnet architecture.')
@@ -502,6 +497,14 @@ class wnet(torch.nn.Module):
             u2_arch = 'fr_multi'
             fr_u2_base_channels = 4
             fr_u2_dilations = (1, 2, 1)
+        model_name = ('wnet' if len(layers) == 3 and layers[-1] == 32
+                      else 'big_wnet')
+        validate_spectral_gate(spectral_gate, model_name, u2_arch=u2_arch,
+                               fr_lite=fr_lite)
+        validate_msfpm_lite(msfpm_lite, model_name, spectral_gate=spectral_gate,
+                            u2_arch=u2_arch, fr_lite=fr_lite)
+        validate_dsea_fusion(dsea_fusion, model_name, u2_arch=u2_arch,
+                             fr_lite=fr_lite)
         if cross_gate_fusion not in FUSION_TYPES:
             raise ValueError('cross_gate_fusion must be one of {}, got {!r}'.format(
                 FUSION_TYPES, cross_gate_fusion))
@@ -577,6 +580,9 @@ class wnet(torch.nn.Module):
         self.mode = mode
         self.u2_arch = u2_arch
         self.fr_lite = bool(fr_lite)
+        self.budget_scope = ('excluded:big_wnet' if len(layers) != 3 else
+                             'excluded:FR-U2' if u2_arch != 'unet' else
+                             'standard_wnet')
         self.cross_stage_bridge = cross_stage_bridge
         self.cross_stage_bridge_scales = cross_stage_bridge_scales
         self.cross_stage_bridge_init = cross_stage_bridge_init
@@ -642,42 +648,41 @@ class wnet(torch.nn.Module):
                     self.bridge_gates.add(scale_name, torch.nn.Parameter(
                         torch.full((1, channels, 1, 1), float(cross_stage_bridge_init))))
 
-        # Constructed last so enabling the fusion never shifts the
-        # initialization order (and therefore the weights) of existing modules.
-        # The RNG save/restore brackets only these opt-in construction sites:
-        # their initialization draws must not perturb the downstream stream
-        # (DataLoader shuffle and augmentation), so same-seed enabled and
-        # disabled arms stay paired. The draws themselves are unchanged.
-        _new_modules_rng_state = torch.get_rng_state()
-        try:
-            self.fusion_modules = None
-            self.fusion_stage_index = None
-            if cross_gate_fusion != 'none':
+        # Isolate each optional module so enabling one cannot change another's
+        # initial weights or the downstream augmentation/shuffle RNG stream.
+        self.fusion_modules = None
+        self.fusion_stage_index = None
+        if cross_gate_fusion != 'none':
+            rng_state = torch.get_rng_state()
+            try:
                 fusion_stage_index = scale_names.index('half')
                 fusion_modules = _FusionModuleContainer()
                 fusion_modules.add('half', build_cross_gate_fusion(
                     cross_gate_fusion, decoder_channels[fusion_stage_index]))
                 self.fusion_modules = fusion_modules
                 self.fusion_stage_index = fusion_stage_index
+            finally:
+                torch.set_rng_state(rng_state)
 
-            # U1-to-U2 half-scale SARF-style complementary gated fusion.
-            # Mutually exclusive with cross_gate_fusion; same construction
-            # bracket so its draws cannot perturb the downstream stream.
-            self.sarf_fusion_modules = None
-            self.sarf_fusion_stage_index = None
-            if sarf_fusion != 'none':
+        self.sarf_fusion_modules = None
+        self.sarf_fusion_stage_index = None
+        if sarf_fusion != 'none':
+            rng_state = torch.get_rng_state()
+            try:
                 sarf_stage_index = scale_names.index('half')
                 sarf_modules = _FusionModuleContainer()
                 sarf_modules.add('half', build_sarf_fusion(
                     sarf_fusion, decoder_channels[sarf_stage_index]))
                 self.sarf_fusion_modules = sarf_modules
                 self.sarf_fusion_stage_index = sarf_stage_index
+            finally:
+                torch.set_rng_state(rng_state)
 
-            # U2 decoder prototype gates: half (16ch) and full (8ch) stages.
-            # Also constructed last for the same RNG/state-dict reason.
-            self.proto_gate_modules = None
-            self.proto_gate_stage_names = {}
-            if proto_gate != 'none':
+        self.proto_gate_modules = None
+        self.proto_gate_stage_names = {}
+        if proto_gate != 'none':
+            rng_state = torch.get_rng_state()
+            try:
                 proto_gate_modules = _ProtoGateContainer()
                 for scale_name in ('half', 'full'):
                     if scale_name not in scale_names:
@@ -687,16 +692,17 @@ class wnet(torch.nn.Module):
                         proto_gate, decoder_channels[stage_index]))
                     self.proto_gate_stage_names[stage_index] = scale_name
                 self.proto_gate_modules = proto_gate_modules
+            finally:
+                torch.set_rng_state(rng_state)
 
-            # U2 encoder bottleneck Haar-DWT split/fuse (32ch at H/4 for the
-            # standard wnet, 64ch for big_wnet). Constructed after every existing
-            # module so enabling it never shifts their initialization.
-            self.dwt_fusion_module = None
-            if dwt_fusion != 'none':
+        self.dwt_fusion_module = None
+        if dwt_fusion != 'none':
+            rng_state = torch.get_rng_state()
+            try:
                 self.dwt_fusion_module = build_dwt_fusion(
                     dwt_fusion, layers[-1])
-        finally:
-            torch.set_rng_state(_new_modules_rng_state)
+            finally:
+                torch.set_rng_state(rng_state)
 
     def _u1_input(self, x):
         """Adapt odd FR inputs without changing the existing U1 module.
@@ -856,7 +862,7 @@ class wnet(torch.nn.Module):
         return deltas
 
     def parameter_budget(self, reference_params=REFERENCE_COMPOUND_PARAMS):
-        """D024 budget report: reference + enabled module deltas vs. cap."""
+        """Report actual trainable count, reference, module deltas and scope."""
         deltas = self.opt_in_param_deltas()
         delta_total = sum(deltas.values())
         trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
@@ -864,9 +870,10 @@ class wnet(torch.nn.Module):
             'reference': int(reference_params),
             'deltas': deltas,
             'delta_total': delta_total,
-            'total': int(reference_params) + delta_total,
+            'total': trainable,
             'max_total': int(MAX_TOTAL_PARAMS),
             'trainable': trainable,
+            'scope': self.budget_scope,
         }
 
 
@@ -874,9 +881,9 @@ def get_arch(model_name, in_c=3, n_classes=1,
              cross_stage_bridge='none', cross_stage_bridge_scales='all', cross_stage_bridge_init=0.0,
              structural_saliency=False, u2_arch='unet', fr_u2_base_channels=8,
              fr_u2_dilations=(1, 2, 4, 2, 1), fr_lite=False,
-             cross_gate_fusion='none', sarf_fusion='none', proto_gate='none',
-             dwt_fusion='none', spectral_gate='none', msfpm_lite='none',
-             dsea_fusion='none'):
+             cross_gate_fusion='none', proto_gate='none', dwt_fusion='none',
+             spectral_gate='none', dsea_fusion='none', sarf_fusion='none',
+             msfpm_lite='none'):
 
     if fr_lite:
         u2_arch = 'fr_multi'

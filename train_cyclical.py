@@ -833,7 +833,7 @@ if __name__ == '__main__':
     print('  dsea_fusion={}'.format(args.dsea_fusion))
     print('  trainable_params={}'.format(
         sum(p.numel() for p in model.parameters() if p.requires_grad)))
-    if model_name == 'wnet':
+    if model_name in ('wnet', 'big_wnet'):
         print('  ' + format_param_budget(model.parameter_budget()))
     optimizer = torch.optim.Adam(model.parameters(), lr=max_lr)
 
